@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.os.Bundle
 import android.provider.MediaStore
 import android.view.Gravity
@@ -12,7 +14,6 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -39,13 +40,14 @@ class MainActivity : ComponentActivity() {
     private lateinit var recButton: Button
     private lateinit var video: VideoCapture<Recorder>
     private var recording: Recording? = null
+    private var stabLine = ""
 
     private val askPermissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
             if (granted[Manifest.permission.CAMERA] == true) {
                 startCamera()
             } else {
-                status.text = "Steady needs camera permission."
+                showStatus("Steady needs camera permission.")
             }
         }
 
@@ -54,6 +56,7 @@ class MainActivity : ComponentActivity() {
         // FIT_CENTER shows the whole recorded frame, so the crop stabilization costs is visible.
         previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
         status = TextView(this).apply {
+            textSize = 12f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.argb(150, 0, 0, 0))
             setPadding(24, 24, 24, 24)
@@ -76,13 +79,18 @@ class MainActivity : ComponentActivity() {
         askPermissions.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
     }
 
+    // shortcut: diagnostics are always on while we learn what phones allow; hide them behind a toggle for real users.
+    private fun showStatus(msg: String) {
+        status.text = "$stabLine\n$msg".trim()
+    }
+
     private fun startCamera() {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             try {
                 bind(future.get())
             } catch (e: Exception) {
-                status.text = "Camera error: ${e.message}"
+                showStatus("Camera error: ${e.message}")
             }
         }, mainExecutor)
     }
@@ -91,9 +99,11 @@ class MainActivity : ComponentActivity() {
     private fun bind(provider: ProcessCameraProvider) {
         val selector = CameraSelector.DEFAULT_BACK_CAMERA
         val info = provider.getCameraInfo(selector)
+        val previewStab = Preview.getPreviewCapabilities(info).isStabilizationSupported
+        val videoStab = Recorder.getVideoCapabilities(info).isStabilizationSupported
         val modes = listOfNotNull(
-            Stab.BOTH.takeIf { Preview.getPreviewCapabilities(info).isStabilizationSupported },
-            Stab.VIDEO.takeIf { Recorder.getVideoCapabilities(info).isStabilizationSupported },
+            Stab.BOTH.takeIf { previewStab },
+            Stab.VIDEO.takeIf { videoStab },
             Stab.OFF
         )
         var lastError: Exception? = null
@@ -114,11 +124,28 @@ class MainActivity : ComponentActivity() {
                 continue
             }
             video = capture
-            status.text = "Stabilization: ${mode.label}"
+            stabLine = "Stabilization: ${mode.label}\n" +
+                "CameraX says: preview=$previewStab, video=$videoStab\n" +
+                hardwareReport() +
+                (lastError?.let { "\nRefused: ${it.message}" } ?: "")
+            showStatus("")
             recButton.isEnabled = true
             return
         }
-        status.text = "Camera error: ${lastError?.message}"
+        showStatus("Camera error: ${lastError?.message}")
+    }
+
+    // What the camera hardware itself lists (0 = off, 1 = on, 2 = preview stabilization), to explain an "off".
+    private fun hardwareReport(): String = try {
+        val cm = getSystemService(CameraManager::class.java)
+        val back = cm.cameraIdList
+            .map { cm.getCameraCharacteristics(it) }
+            .first { it.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
+        val electronic = back.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toList()
+        val optical = back.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toList()
+        "Camera hardware: electronic modes=$electronic, optical modes=$optical"
+    } catch (e: Exception) {
+        "Camera hardware: unreadable (${e.message})"
     }
 
     private fun toggleRecording() {
@@ -127,8 +154,10 @@ class MainActivity : ComponentActivity() {
             active.stop()
             return
         }
+        // Same recipe as CameraX's own sample: explicit .mp4 name and video/mp4, so no phone has to guess the type.
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "STEADY_${System.currentTimeMillis()}")
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "STEADY_${System.currentTimeMillis()}.mp4")
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
             put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/Steady")
         }
         val output = MediaStoreOutputOptions
@@ -143,8 +172,11 @@ class MainActivity : ComponentActivity() {
             if (event is VideoRecordEvent.Finalize) {
                 recording = null
                 recButton.text = "REC"
-                val msg = if (event.hasError()) "Save failed (error ${event.error})" else "Saved to Movies/Steady"
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                // The cause is the phone's real reason; it stays on screen so you can screenshot it.
+                showStatus(
+                    if (event.hasError()) "Save failed (error ${event.error}): ${event.cause}"
+                    else "Saved to Movies/Steady"
+                )
             }
         }
         recButton.text = "STOP"
