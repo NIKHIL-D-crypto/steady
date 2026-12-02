@@ -1,0 +1,28 @@
+name: build-apk
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write # lets the job publish the APK as a release
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: 9.1.0 # the version AGP 9.0.1 is built against; no wrapper files needed
+          cache-provider: basic # open-source cache, nothing proprietary or paid
+      - run: gradle assembleDebug -Dorg.gradle.jvmargs=-Xmx2g
+      # Rolling release named "latest": the APK is one tap on the Releases page.
+      - run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest build/outputs/apk/debug/*.apk --target "$GITHUB_SHA" --title "Steady (latest build)" --notes "Debug build of $GITHUB_SHA"
