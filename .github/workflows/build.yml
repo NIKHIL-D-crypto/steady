@@ -21,16 +21,16 @@ jobs:
         with:
           gradle-version: 9.9.3 # updated to latest stable release
           cache-provider: basic # open-source cache, nothing proprietary or paid
+      
       - run: gradle assembleDebug -Dorg.gradle.jvmargs=-Xmx2g
-      # Rolling release named "latest": the APK is one tap on the Releases page.
-      - run: |
-          gh release delete latest --cleanup-tag --yes || true
-          gh release create latest build/outputs/apk/debug/*.apk --target "$GITHUB_SHA" --title "Steady (latest build)" --notes "Debug build of $GITHUB_SHA"
-                - run: gradle assembleDebug -Dorg.gradle.jvmargs=-Xmx2g
 
       # Save the APK as a downloadable artifact in the GitHub UI
       - uses: actions/upload-artifact@v4
         with:
           name: debug-apk
           path: build/outputs/apk/debug/*.apk
+
+      - run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest build/outputs/apk/debug/*.apk --target "$GITHUB_SHA" --title "Steady (latest build)" --notes "Debug build of $GITHUB_SHA"
           
