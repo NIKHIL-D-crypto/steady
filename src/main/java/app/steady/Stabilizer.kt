@@ -1,12 +1,6 @@
 package app.steady
 
-import android.content.Context
-import android.graphics.Matrix
 import android.graphics.SurfaceTexture
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -24,116 +18,109 @@ import androidx.camera.core.SurfaceRequest
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executor
+import kotlin.math.abs
 import kotlin.math.exp
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import android.opengl.Matrix as GlMatrix
 
-// shortcut: fixed strength. ZOOM is the crop that gives shake room to be cancelled; TAU is how slowly the "smooth
+// shortcut: fixed strength. ZOOM is the crop that gives shake room to be cancelled; TAU is how slowly the "steady
 // path" follows the real one (bigger = steadier but lags slow pans). Make them a slider when the basics work.
 private const val ZOOM = 1.1f
 private const val TAU = 0.5
+private const val SMALL = 160 // long side, in pixels, of the tiny picture we measure motion on
+private const val RANGE = 12  // biggest jump between two frames the measurement looks for, in those pixels
 
-// Turns the gyroscope into: "how far was the phone from its own smooth path at time t?"
-class Gyro(context: Context) : SensorEventListener {
-    private val sensors = context.getSystemService(SensorManager::class.java)
-    private val gyro: Sensor? = sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-    private val thread = HandlerThread("steady-gyro").apply { start() }
+// Measures how far the picture moved between two tiny grey frames, by sliding their row and column brightness
+// profiles against each other. Cheap enough for any phone; it only sees sideways and up/down movement.
+class ShiftEstimator(private val w: Int, private val h: Int) {
+    private val cols = FloatArray(w - 1)
+    private val rows = FloatArray(h - 1)
+    private val prevCols = FloatArray(w - 1)
+    private val prevRows = FloatArray(h - 1)
+    private var hasPrev = false
 
-    val available: Boolean get() = gyro != null
-
-    private val size = 512
-    private val times = LongArray(size)
-    private val shakeX = FloatArray(size) // radians about the phone's x axis (tilt) that would cancel the shake
-    private val shakeY = FloatArray(size) // radians about the phone's y axis (turn) that would cancel the shake
-    private var head = 0
-    private var filled = 0
-    private var angX = 0.0
-    private var angY = 0.0
-    private var smoothX = 0.0
-    private var smoothY = 0.0
-    @Volatile private var last = 0L
-
-    fun start() {
-        last = 0L
-        // 200 Hz is the most Android allows without a special permission, and plenty for hand shake.
-        gyro?.let { sensors.registerListener(this, it, 5000, Handler(thread.looper)) }
+    fun reset() {
+        hasPrev = false
     }
 
-    fun stop() = sensors.unregisterListener(this)
-
-    fun release() {
-        stop()
-        thread.quitSafely()
-    }
-
-    override fun onSensorChanged(e: SensorEvent) {
-        val t = e.timestamp
-        if (last != 0L) {
-            val dt = (t - last) * 1e-9
-            angX += e.values[0] * dt
-            angY += e.values[1] * dt
-            val a = 1.0 - exp(-dt / TAU)
-            smoothX += a * (angX - smoothX)
-            smoothY += a * (angY - smoothY)
-            synchronized(this) {
-                head = (head + 1) % size
-                times[head] = t
-                shakeX[head] = (smoothX - angX).toFloat()
-                shakeY[head] = (smoothY - angY).toFloat()
-                filled = min(filled + 1, size)
+    // rgba holds w*h pixels, bottom row first. out[0] = movement to the right, out[1] = movement up, in pixels.
+    fun estimate(rgba: ByteBuffer, out: FloatArray) {
+        out[0] = 0f
+        out[1] = 0f
+        val colSum = IntArray(w)
+        val rowSum = IntArray(h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val v = rgba.get((y * w + x) * 4).toInt() and 0xFF
+                colSum[x] += v
+                rowSum[y] += v
             }
         }
-        last = t
+        // Differences between neighbours keep the edges and drop overall brightness, so exposure changes matter less.
+        for (x in 0 until w - 1) cols[x] = (colSum[x + 1] - colSum[x]).toFloat()
+        for (y in 0 until h - 1) rows[y] = (rowSum[y + 1] - rowSum[y]).toFloat()
+        if (hasPrev) {
+            out[0] = shift(cols, prevCols)
+            out[1] = shift(rows, prevRows)
+        }
+        cols.copyInto(prevCols)
+        rows.copyInto(prevRows)
+        hasPrev = true
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
-
-    @Synchronized
-    fun newest(): Long = if (filled == 0) 0L else times[head]
-
-    // Fills out[0] (about x) and out[1] (about y) with the shake at time t (ns, same clock as sensor events).
-    @Synchronized
-    fun shakeAt(t: Long, out: FloatArray) {
-        if (filled == 0) {
-            out[0] = 0f
-            out[1] = 0f
-            return
+    // How far (in samples, + = towards higher index) the content of prev has moved to give cur. 0 when unsure.
+    private fun shift(cur: FloatArray, prev: FloatArray): Float {
+        val n = cur.size
+        val cost = FloatArray(2 * RANGE + 1)
+        var total = 0f
+        var best = Float.MAX_VALUE
+        var bestS = 0
+        for (s in -RANGE..RANGE) {
+            var sum = 0f
+            var count = 0
+            for (i in max(0, s) until min(n, n + s)) {
+                sum += abs(cur[i] - prev[i - s])
+                count++
+            }
+            val c = sum / max(count, 1)
+            cost[s + RANGE] = c
+            total += c
+            if (c < best) {
+                best = c
+                bestS = s
+            }
         }
-        var i = head
-        var steps = 0
-        while (times[i] > t && steps < filled - 1) {
-            i = (i - 1 + size) % size
-            steps++
+        val mean = total / cost.size
+        // A flat picture, or no clear winner among the candidates: better to say "no movement" than to guess.
+        if (mean < 20f || mean - best < 0.35f * mean) return 0f
+        val k = bestS + RANGE
+        if (k in 1 until cost.size - 1) {
+            val a = cost[k - 1]
+            val b = cost[k]
+            val c = cost[k + 1]
+            val d = a - 2 * b + c
+            if (d > 0f) return bestS + 0.5f * (a - c) / d // sub-pixel: the bottom of the curve through the 3 costs
         }
-        out[0] = shakeX[i]
-        out[1] = shakeY[i]
+        return bestS.toFloat()
     }
 }
 
-private class Out(
-    val output: SurfaceOutput,
-    val eglSurface: EGLSurface,
-    val width: Int,
-    val height: Int,
-    val vectors: Matrix,
-    val scale: Float // output pixels per sensor pixel, shown on screen so a wrong mapping is visible
-)
+private class Out(val output: SurfaceOutput, val eglSurface: EGLSurface, val width: Int, val height: Int)
 
-// Receives camera frames, shifts each one against the shake the gyroscope measured, and draws the result into the
-// single output CameraX shares between the preview and the recording, so both show the same stabilized picture.
-class StabilizerProcessor(
-    private val gyro: Gyro,
-    private val focalPx: Float,         // lens focal length in sensor pixels
-    private val sensorOrientation: Int, // degrees the raw sensor image is turned from the phone's upright
-    private val clockOffsetNs: Long,    // camera clock -> sensor clock
-    private val onMetrics: (String) -> Unit
-) : SurfaceProcessor {
-    // Set from the UI thread to A/B test and to find the right signs on a real phone.
-    @Volatile var enabled = true
-    @Volatile var signH = 1f
-    @Volatile var signV = 1f
+// Receives camera frames, slides each one against the shake measured in the picture itself, and draws the result into
+// the single output CameraX shares between the preview and the recording, so both show the same steadied picture.
+class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProcessor {
+    // Set from the UI thread: switches the stabilizer on and off so you can compare.
+    @Volatile
+    var enabled = true
+        set(value) {
+            field = value
+            resetPending = true
+        }
+    @Volatile var framesDrawn = 0
+    @Volatile private var resetPending = true
 
     private val thread = HandlerThread("steady-gl").apply { start() }
     private val handler = Handler(thread.looper)
@@ -144,12 +131,24 @@ class StabilizerProcessor(
     private var config: EGLConfig? = null
     private var pbuffer: EGLSurface = EGL14.EGL_NO_SURFACE
     private var texId = 0
-    private var program = 0
-    private var aPos = 0
-    private var aTex = 0
-    private var uMat = 0
+    private var mainProgram = 0
+    private var mainPos = 0
+    private var mainTex = 0
+    private var mainMat = 0
+    private var greyProgram = 0
+    private var greyPos = 0
+    private var greyTex = 0
+    private var greyMat = 0
+    private var greyStep = 0
     private var current: SurfaceTexture? = null
     private val outs = ArrayList<Out>()
+
+    // The tiny grey copy of each frame that the movement is measured on.
+    private var fbo = 0
+    private var smallW = 0
+    private var smallH = 0
+    private var estimator: ShiftEstimator? = null
+    private lateinit var readBuf: ByteBuffer
 
     private val quad = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
         put(floatArrayOf(-1f, -1f, 0f, 0f, 1f, -1f, 1f, 0f, -1f, 1f, 0f, 1f, 1f, 1f, 1f, 1f))
@@ -159,8 +158,10 @@ class StabilizerProcessor(
     private val outMatrix = FloatArray(16)
     private val shiftMatrix = FloatArray(16)
     private val finalMatrix = FloatArray(16)
-    private val shake = FloatArray(2)
-    private val vec = FloatArray(2)
+    private val motion = FloatArray(2)
+    private var fixS = 0f // how far the picture is currently slid, as a fraction of its width
+    private var fixT = 0f // ... and of its height (up is positive)
+    private var lastFrameNs = 0L
     private var frames = 0
     private var windowStartNs = 0L
 
@@ -191,11 +192,8 @@ class StabilizerProcessor(
             val eglSurface = EGL14.eglCreateWindowSurface(display, config, surface, intArrayOf(EGL14.EGL_NONE), 0)
             check(eglSurface != EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface failed" }
             val size = surfaceOutput.getSize()
-            // Maps a shift measured in the phone's upright picture to a shift in this output's pixels.
-            val vectors = Matrix(surfaceOutput.getSensorToBufferTransform()).apply { preRotate(-sensorOrientation.toFloat()) }
-            val unit = floatArrayOf(1f, 0f)
-            vectors.mapVectors(unit)
-            outs.add(Out(surfaceOutput, eglSurface, size.width, size.height, vectors, hypot(unit[0], unit[1])))
+            if (estimator == null) createAnalysis(size.width, size.height)
+            outs.add(Out(surfaceOutput, eglSurface, size.width, size.height))
         } catch (e: Exception) {
             surfaceOutput.close()
             onMetrics("Stabilizer error: ${e.message}")
@@ -216,68 +214,128 @@ class StabilizerProcessor(
             st.updateTexImage()
             st.getTransformMatrix(texMatrix)
             val frameNs = st.timestamp
-            val sensorNs = frameNs + clockOffsetNs
-            gyro.shakeAt(sensorNs, shake)
+            if (resetPending) {
+                resetPending = false
+                fixS = 0f
+                fixT = 0f
+                lastFrameNs = 0L
+                estimator?.reset()
+            }
+            var measured = false
             for (o in outs) {
                 o.output.updateTransformMatrix(outMatrix, texMatrix)
-                var zoom = 1f
-                var shiftS = 0f
-                var shiftT = 0f
-                if (enabled) {
-                    zoom = ZOOM
-                    // Phone shake (radians) -> how far the picture must slide (pixels: right, down) -> output texture units.
-                    vec[0] = focalPx * shake[1] * signH
-                    vec[1] = focalPx * shake[0] * signV
-                    o.vectors.mapVectors(vec)
-                    val limit = (ZOOM - 1f) / 2f // beyond this the edge of the camera picture would show
-                    shiftS = max(-limit, min(limit, vec[0] / o.width))
-                    shiftT = max(-limit, min(limit, -vec[1] / o.height))
+                if (!measured) {
+                    measured = true
+                    if (enabled) follow(frameNs)
                 }
+                val zoom = if (enabled) ZOOM else 1f
+                val s = if (enabled) fixS else 0f
+                val t = if (enabled) fixT else 0f
+                // Texture coordinates run opposite to the picture, so this zooms about the centre and slides by (s, t).
                 GlMatrix.setIdentityM(shiftMatrix, 0)
                 shiftMatrix[0] = 1f / zoom
                 shiftMatrix[5] = 1f / zoom
-                shiftMatrix[12] = 0.5f - 0.5f / zoom - shiftS / zoom
-                shiftMatrix[13] = 0.5f - 0.5f / zoom - shiftT / zoom
+                shiftMatrix[12] = 0.5f - 0.5f / zoom - s / zoom
+                shiftMatrix[13] = 0.5f - 0.5f / zoom - t / zoom
                 GlMatrix.multiplyMM(finalMatrix, 0, outMatrix, 0, shiftMatrix, 0)
                 drawQuad(o, frameNs)
             }
-            countFrame(sensorNs)
+            if (outs.isNotEmpty()) framesDrawn++ // frames with nowhere to go do not count as a working stabilizer
+            countFrame()
         } catch (e: Exception) {
             onMetrics("Stabilizer error: ${e.message}")
         }
     }
 
+    // Measures how far the picture jumped since the last frame, and slides it back by most of that jump. The slide
+    // then relaxes towards zero, so slow, deliberate movement still gets through and only quick shake is cancelled.
+    private fun follow(frameNs: Long) {
+        val est = estimator ?: return
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        GLES20.glViewport(0, 0, smallW, smallH)
+        GLES20.glUseProgram(greyProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
+        bindQuad(greyPos, greyTex)
+        GLES20.glUniformMatrix4fv(greyMat, 1, false, outMatrix, 0)
+        GLES20.glUniform2f(greyStep, 1f / (4 * smallW), 1f / (4 * smallH))
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        readBuf.clear()
+        GLES20.glReadPixels(0, 0, smallW, smallH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuf)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        est.estimate(readBuf, motion)
+
+        val dt = if (lastFrameNs == 0L) 0.033 else ((frameNs - lastFrameNs) * 1e-9).coerceIn(0.001, 0.2)
+        lastFrameNs = frameNs
+        val keep = exp(-dt / TAU).toFloat()
+        val limit = (ZOOM - 1f) / 2f // beyond this the edge of the camera picture would show
+        fixS = max(-limit, min(limit, keep * (fixS - motion[0] / smallW)))
+        fixT = max(-limit, min(limit, keep * (fixT - motion[1] / smallH)))
+    }
+
+    private fun bindQuad(pos: Int, tex: Int) {
+        quad.position(0)
+        GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 16, quad)
+        GLES20.glEnableVertexAttribArray(pos)
+        quad.position(2)
+        GLES20.glVertexAttribPointer(tex, 2, GLES20.GL_FLOAT, false, 16, quad)
+        GLES20.glEnableVertexAttribArray(tex)
+    }
+
     private fun drawQuad(o: Out, frameNs: Long) {
         EGL14.eglMakeCurrent(display, o.eglSurface, o.eglSurface, context)
         GLES20.glViewport(0, 0, o.width, o.height)
-        GLES20.glUseProgram(program)
+        GLES20.glUseProgram(mainProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
-        quad.position(0)
-        GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 16, quad)
-        GLES20.glEnableVertexAttribArray(aPos)
-        quad.position(2)
-        GLES20.glVertexAttribPointer(aTex, 2, GLES20.GL_FLOAT, false, 16, quad)
-        GLES20.glEnableVertexAttribArray(aTex)
-        GLES20.glUniformMatrix4fv(uMat, 1, false, finalMatrix, 0)
+        bindQuad(mainPos, mainTex)
+        GLES20.glUniformMatrix4fv(mainMat, 1, false, finalMatrix, 0)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         EGLExt.eglPresentationTimeANDROID(display, o.eglSurface, frameNs)
         EGL14.eglSwapBuffers(display, o.eglSurface)
     }
 
-    // Measured, not guessed: frames per second through this stage, and how far behind the camera frame the newest
-    // gyroscope reading is. A "lag" of seconds or negative numbers means the two clocks do not line up.
-    private fun countFrame(sensorNs: Long) {
+    // Measured, not guessed: frames per second through this stage, the latest measured shake (in measurement
+    // pixels) and how far the picture is slid to cancel it. All zeros while the phone is still.
+    private fun countFrame() {
         frames++
         val now = System.nanoTime()
         if (windowStartNs == 0L) windowStartNs = now
         if (now - windowStartNs >= 1_000_000_000L) {
             val fps = frames * 1e9 / (now - windowStartNs)
-            val lagMs = (gyro.newest() - sensorNs) / 1e6
-            onMetrics("Steady stage: %.0f fps, gyro lag %.0f ms, map x%.2f".format(fps, lagMs, outs.firstOrNull()?.scale ?: 0f))
+            onMetrics(
+                "Steady stage: %.0f fps | shake %+.1f,%+.1f | slide %+.1f%%,%+.1f%%"
+                    .format(fps, motion[0], motion[1], fixS * 100, fixT * 100)
+            )
             frames = 0
             windowStartNs = now
         }
+    }
+
+    private fun createAnalysis(outW: Int, outH: Int) {
+        val longSide = max(outW, outH).toFloat()
+        smallW = max(16, (outW * SMALL / longSide).roundToInt())
+        smallH = max(16, (outH * SMALL / longSide).roundToInt())
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        val tex = ids[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, smallW, smallH, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
+        )
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glGenFramebuffers(1, ids, 0)
+        fbo = ids[0]
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, tex, 0
+        )
+        val complete = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        check(complete) { "measurement buffer is incomplete" }
+        readBuf = ByteBuffer.allocateDirect(smallW * smallH * 4)
+        estimator = ShiftEstimator(smallW, smallH)
     }
 
     private fun ensureGl() {
@@ -314,16 +372,26 @@ class StabilizerProcessor(
         GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-        program = GLES20.glCreateProgram()
-        GLES20.glAttachShader(program, compile(GLES20.GL_VERTEX_SHADER, VERTEX))
-        GLES20.glAttachShader(program, compile(GLES20.GL_FRAGMENT_SHADER, FRAGMENT))
+        mainProgram = link(MAIN_VERTEX, MAIN_FRAGMENT)
+        mainPos = GLES20.glGetAttribLocation(mainProgram, "aPos")
+        mainTex = GLES20.glGetAttribLocation(mainProgram, "aTex")
+        mainMat = GLES20.glGetUniformLocation(mainProgram, "uMat")
+        greyProgram = link(GREY_VERTEX, GREY_FRAGMENT)
+        greyPos = GLES20.glGetAttribLocation(greyProgram, "aPos")
+        greyTex = GLES20.glGetAttribLocation(greyProgram, "aTex")
+        greyMat = GLES20.glGetUniformLocation(greyProgram, "uMat")
+        greyStep = GLES20.glGetUniformLocation(greyProgram, "uStep")
+    }
+
+    private fun link(vertex: String, fragment: String): Int {
+        val program = GLES20.glCreateProgram()
+        GLES20.glAttachShader(program, compile(GLES20.GL_VERTEX_SHADER, vertex))
+        GLES20.glAttachShader(program, compile(GLES20.GL_FRAGMENT_SHADER, fragment))
         GLES20.glLinkProgram(program)
         val linked = IntArray(1)
         GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linked, 0)
         check(linked[0] != 0) { "shader link: " + GLES20.glGetProgramInfoLog(program) }
-        aPos = GLES20.glGetAttribLocation(program, "aPos")
-        aTex = GLES20.glGetAttribLocation(program, "aTex")
-        uMat = GLES20.glGetUniformLocation(program, "uMat")
+        return program
     }
 
     private fun compile(type: Int, source: String): Int {
@@ -352,7 +420,8 @@ class StabilizerProcessor(
     }
 
     private companion object {
-        const val VERTEX = """
+        // The picture you see and record: one camera sample per pixel, moved by the matrix.
+        const val MAIN_VERTEX = """
 attribute vec4 aPos;
 attribute vec4 aTex;
 uniform mat4 uMat;
@@ -362,13 +431,47 @@ void main() {
     vTex = (uMat * aTex).xy;
 }
 """
-        const val FRAGMENT = """
+        const val MAIN_FRAGMENT = """
 #extension GL_OES_EGL_image_external : require
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 varying vec2 vTex;
 uniform samplerExternalOES uTexture;
 void main() {
     gl_FragColor = texture2D(uTexture, vTex);
+}
+"""
+        // The tiny grey copy: each of its pixels averages a 4 x 4 patch of the camera picture.
+        const val GREY_VERTEX = """
+attribute vec4 aPos;
+attribute vec4 aTex;
+varying vec2 vOut;
+void main() {
+    gl_Position = aPos;
+    vOut = aTex.xy;
+}
+"""
+        const val GREY_FRAGMENT = """
+#extension GL_OES_EGL_image_external : require
+precision mediump float;
+varying vec2 vOut;
+uniform samplerExternalOES uTexture;
+uniform mat4 uMat;
+uniform vec2 uStep;
+void main() {
+    float sum = 0.0;
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            vec2 p = vOut + (vec2(float(i), float(j)) - 1.5) * uStep;
+            vec3 c = texture2D(uTexture, (uMat * vec4(p, 0.0, 1.0)).xy).rgb;
+            sum += dot(c, vec3(0.299, 0.587, 0.114));
+        }
+    }
+    float g = sum / 16.0;
+    gl_FragColor = vec4(g, g, g, 1.0);
 }
 """
     }

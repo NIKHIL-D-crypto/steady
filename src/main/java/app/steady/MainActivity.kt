@@ -4,10 +4,11 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.hardware.Sensor
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.os.Bundle
-import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -30,11 +31,11 @@ import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.core.util.Consumer
 
-// Best first: the phone's own stabilizer if it has one, else ours (gyroscope), else none.
+// Best first: the phone's own stabilizer if it has one, else ours (it measures shake in the picture), else none.
 private enum class Stab(val label: String) {
     OS_BOTH("phone's own, on for preview and video"),
     OS_VIDEO("phone's own, on for video only (preview may not be stabilized)"),
-    OWN("Steady's own gyro stabilizer"),
+    OWN("Steady's own, measured from the picture"),
     OFF("off (not supported, or refused, by this phone)")
 }
 
@@ -45,10 +46,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var recButton: Button
     private lateinit var stabButton: Button
     private lateinit var video: VideoCapture<Recorder>
-    private lateinit var gyro: Gyro
+    private var cameraProvider: ProcessCameraProvider? = null
     private var recording: Recording? = null
     private var processor: StabilizerProcessor? = null
-    private var calib = 1 // 0 = off, 1..4 = A..D, see applyCalibration
     private var stabLine = ""
     private var metrics = ""
     private var message = ""
@@ -64,7 +64,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        gyro = Gyro(this)
         // FIT_CENTER shows the whole recorded frame, so the crop stabilization costs is visible.
         previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
         status = TextView(this).apply {
@@ -79,11 +78,11 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { toggleRecording() }
         }
         stabButton = Button(this).apply {
-            text = "STAB"
+            text = "STAB ON"
             isEnabled = false // only when Steady's own stabilizer is running
             setOnClickListener {
-                calib = (calib + 1) % 5
-                applyCalibration()
+                processor?.let { it.enabled = !it.enabled }
+                showStabButton()
             }
         }
         setContentView(FrameLayout(this).apply {
@@ -103,19 +102,8 @@ class MainActivity : ComponentActivity() {
         askPermissions.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
     }
 
-    override fun onStart() {
-        super.onStart()
-        gyro.start()
-    }
-
-    override fun onStop() {
-        gyro.stop()
-        super.onStop()
-    }
-
     override fun onDestroy() {
         processor?.release()
-        gyro.release()
         super.onDestroy()
     }
 
@@ -129,15 +117,8 @@ class MainActivity : ComponentActivity() {
         render()
     }
 
-    // A..D are the four ways the two shake directions could be flipped. Whichever looks steadiest when you shake
-    // the phone is the right one for the phone; we then hard-code it.
-    private fun applyCalibration() {
-        processor?.let {
-            it.enabled = calib != 0
-            it.signH = if (calib == 2 || calib == 4) -1f else 1f
-            it.signV = if (calib == 3 || calib == 4) -1f else 1f
-        }
-        stabButton.text = "STAB " + arrayOf("OFF", "A", "B", "C", "D")[calib]
+    private fun showStabButton() {
+        stabButton.text = if (processor?.enabled == false) "STAB OFF" else "STAB ON"
     }
 
     private fun startCamera() {
@@ -152,7 +133,8 @@ class MainActivity : ComponentActivity() {
     }
 
     // Tries the best stabilizer this phone can run, then steps down if CameraX refuses the combination.
-    private fun bind(provider: ProcessCameraProvider) {
+    private fun bind(provider: ProcessCameraProvider, allowOwn: Boolean = true) {
+        cameraProvider = provider
         val selector = CameraSelector.DEFAULT_BACK_CAMERA
         val info = provider.getCameraInfo(selector)
         val previewStab = Preview.getPreviewCapabilities(info).isStabilizationSupported
@@ -160,7 +142,7 @@ class MainActivity : ComponentActivity() {
         val modes = listOfNotNull(
             Stab.OS_BOTH.takeIf { previewStab },
             Stab.OS_VIDEO.takeIf { videoStab },
-            Stab.OWN.takeIf { gyro.available },
+            Stab.OWN.takeIf { allowOwn },
             Stab.OFF
         )
         var lastError: Exception? = null
@@ -177,7 +159,7 @@ class MainActivity : ComponentActivity() {
             try {
                 provider.unbindAll()
                 if (mode == Stab.OWN) {
-                    val p = newProcessor()
+                    val p = StabilizerProcessor { line -> runOnUiThread { metrics = line; render() } }
                     own = p
                     val effect = object : CameraEffect(
                         CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
@@ -202,9 +184,24 @@ class MainActivity : ComponentActivity() {
                 hardwareReport() +
                 (lastError?.let { "\nRefused: ${it.message}" } ?: "")
             stabButton.isEnabled = own != null
-            applyCalibration()
+            showStabButton()
             showStatus("")
             recButton.isEnabled = true
+            // The stabilizer has never been proven on every phone: if it draws nothing, carry on without it.
+            val guarded = own
+            if (guarded != null) {
+                previewView.postDelayed({
+                    if (processor === guarded && guarded.framesDrawn == 0) {
+                        guarded.release()
+                        try {
+                            bind(provider, allowOwn = false)
+                            showStatus("Steady's stabilizer drew no picture, so it was switched off.")
+                        } catch (e: Exception) {
+                            showStatus("Camera error: ${e.message}")
+                        }
+                    }
+                }, 3000)
+            }
             return
         }
         showStatus("Camera error: ${lastError?.message}")
@@ -217,32 +214,13 @@ class MainActivity : ComponentActivity() {
             .first { it.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
     }
 
-    // Reads what the stabilizer needs to turn gyroscope angles into picture shifts for this exact camera.
-    private fun newProcessor(): StabilizerProcessor {
-        val c = backCamera()
-        val focalMm = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)!![0]
-        val pixels = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)!!
-        val sensorMm = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)!!
-        val orientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION)!!
-        val sameClock = c.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
-            CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
-        // Frames are stamped on the camera's clock; if that is not the sensors' clock, convert.
-        val clockOffsetNs = if (sameClock) 0L else SystemClock.elapsedRealtimeNanos() - System.nanoTime()
-        val focalPx = focalMm * pixels.width / sensorMm.width
-        return StabilizerProcessor(gyro, focalPx, orientation, clockOffsetNs) { line ->
-            runOnUiThread {
-                metrics = line
-                render()
-            }
-        }
-    }
-
     // What the camera hardware itself lists (0 = off, 1 = on, 2 = preview stabilization), to explain an "off".
     private fun hardwareReport(): String = try {
         val back = backCamera()
         val electronic = back.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toList()
         val optical = back.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toList()
-        "Camera hardware: electronic modes=$electronic, optical modes=$optical"
+        val gyroscope = getSystemService(SensorManager::class.java).getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null
+        "Camera hardware: electronic modes=$electronic, optical modes=$optical, gyroscope=$gyroscope"
     } catch (e: Exception) {
         "Camera hardware: unreadable (${e.message})"
     }
