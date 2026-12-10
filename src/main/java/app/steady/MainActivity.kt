@@ -11,6 +11,7 @@ import android.hardware.camera2.CameraManager
 import android.os.Bundle
 import android.provider.MediaStore
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
@@ -49,6 +50,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var stabButton: Button
     private lateinit var cropLabel: TextView
     private lateinit var cropBar: SeekBar
+    private var showInfo = false // shortcut: resets each launch, save it if you want it remembered
     private var cropPct = 10 // shortcut: resets each launch, save it if you want it remembered
     private lateinit var video: VideoCapture<Recorder>
     private var cameraProvider: ProcessCameraProvider? = null
@@ -90,6 +92,13 @@ class MainActivity : ComponentActivity() {
                 showStabButton()
             }
         }
+        val infoButton = Button(this).apply {
+            text = "INFO"
+            setOnClickListener {
+                showInfo = !showInfo
+                render()
+            }
+        }
         cropLabel = TextView(this).apply {
             setTextColor(Color.WHITE)
             setPadding(24, 0, 0, 0)
@@ -118,6 +127,10 @@ class MainActivity : ComponentActivity() {
             stabLp.bottomMargin = 48
             stabLp.marginEnd = 24
             addView(stabButton, stabLp)
+            val infoLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START)
+            infoLp.bottomMargin = 48
+            infoLp.marginStart = 24
+            addView(infoButton, infoLp)
             val cropRow = LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(cropLabel)
@@ -136,9 +149,11 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    // shortcut: diagnostics are always on while we learn what phones allow; hide them behind a toggle for real users.
+    // Diagnostics only when INFO is on; messages (saved, errors) always show.
     private fun render() {
-        status.text = listOf(stabLine, metrics, message).filter { it.isNotEmpty() }.joinToString("\n")
+        val lines = if (showInfo) listOf(stabLine, metrics, message) else listOf(message)
+        status.text = lines.filter { it.isNotEmpty() }.joinToString("\n")
+        status.visibility = if (status.text.isEmpty()) View.GONE else View.VISIBLE
     }
 
     private fun showStatus(msg: String) {
