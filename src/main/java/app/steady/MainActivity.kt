@@ -15,6 +15,8 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -45,6 +47,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var status: TextView
     private lateinit var recButton: Button
     private lateinit var stabButton: Button
+    private lateinit var cropLabel: TextView
+    private lateinit var cropBar: SeekBar
+    private var cropPct = 10 // shortcut: resets each launch, save it if you want it remembered
     private lateinit var video: VideoCapture<Recorder>
     private var cameraProvider: ProcessCameraProvider? = null
     private var recording: Recording? = null
@@ -85,6 +90,22 @@ class MainActivity : ComponentActivity() {
                 showStabButton()
             }
         }
+        cropLabel = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setPadding(24, 0, 0, 0)
+        }
+        cropBar = SeekBar(this).apply {
+            min = 2
+            max = 30
+            progress = cropPct
+            isEnabled = false // only when Steady's own stabilizer is running
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) = setCrop(value)
+                override fun onStartTrackingTouch(bar: SeekBar) {}
+                override fun onStopTrackingTouch(bar: SeekBar) {}
+            })
+        }
+        setCrop(cropPct)
         setContentView(FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             fitsSystemWindows = true
@@ -97,6 +118,14 @@ class MainActivity : ComponentActivity() {
             stabLp.bottomMargin = 48
             stabLp.marginEnd = 24
             addView(stabButton, stabLp)
+            val cropRow = LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(cropLabel)
+                addView(cropBar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            }
+            val cropLp = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)
+            cropLp.bottomMargin = 48 + (64 * resources.displayMetrics.density).toInt() // just above the buttons
+            addView(cropRow, cropLp)
         })
         // Audio is optional: if it is denied we still record, silently.
         askPermissions.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
@@ -115,6 +144,13 @@ class MainActivity : ComponentActivity() {
     private fun showStatus(msg: String) {
         message = msg
         render()
+    }
+
+    // More crop gives shake more room to be cancelled, at the cost of a narrower picture.
+    private fun setCrop(pct: Int) {
+        cropPct = pct
+        cropLabel.text = "Crop $pct%"
+        processor?.zoom = 1f + pct / 100f
     }
 
     private fun showStabButton() {
@@ -160,6 +196,7 @@ class MainActivity : ComponentActivity() {
                 provider.unbindAll()
                 if (mode == Stab.OWN) {
                     val p = StabilizerProcessor { line -> runOnUiThread { metrics = line; render() } }
+                    p.zoom = 1f + cropPct / 100f
                     own = p
                     val effect = object : CameraEffect(
                         CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
@@ -184,6 +221,7 @@ class MainActivity : ComponentActivity() {
                 hardwareReport() +
                 (lastError?.let { "\nRefused: ${it.message}" } ?: "")
             stabButton.isEnabled = own != null
+            cropBar.isEnabled = own != null
             showStabButton()
             showStatus("")
             recButton.isEnabled = true

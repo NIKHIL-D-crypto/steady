@@ -25,9 +25,8 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import android.opengl.Matrix as GlMatrix
 
-// shortcut: fixed strength. ZOOM is the crop that gives shake room to be cancelled; TAU is how slowly the "steady
-// path" follows the real one (bigger = steadier but lags slow pans). Make them a slider when the basics work.
-private const val ZOOM = 1.1f
+// TAU is how slowly the "steady path" follows the real one (bigger = steadier but lags slow pans).
+// shortcut: fixed, make it a setting if the crop slider alone is not enough.
 private const val TAU = 0.5
 private const val SMALL = 160 // long side, in pixels, of the tiny picture we measure motion on
 private const val RANGE = 12  // biggest jump between two frames the measurement looks for, in those pixels
@@ -119,6 +118,8 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
             field = value
             resetPending = true
         }
+    // Set from the UI thread: how much the picture is enlarged, which is the room shake can be cancelled in (1.1 = 10%).
+    @Volatile var zoom = 1.1f
     @Volatile var framesDrawn = 0
     @Volatile private var resetPending = true
 
@@ -221,22 +222,22 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
                 lastFrameNs = 0L
                 estimator?.reset()
             }
+            val z = if (enabled) zoom else 1f // read once, so the measurement and the picture agree
             var measured = false
             for (o in outs) {
                 o.output.updateTransformMatrix(outMatrix, texMatrix)
                 if (!measured) {
                     measured = true
-                    if (enabled) follow(frameNs)
+                    if (enabled) follow(frameNs, z)
                 }
-                val zoom = if (enabled) ZOOM else 1f
                 val s = if (enabled) fixS else 0f
                 val t = if (enabled) fixT else 0f
                 // Texture coordinates run opposite to the picture, so this zooms about the centre and slides by (s, t).
                 GlMatrix.setIdentityM(shiftMatrix, 0)
-                shiftMatrix[0] = 1f / zoom
-                shiftMatrix[5] = 1f / zoom
-                shiftMatrix[12] = 0.5f - 0.5f / zoom - s / zoom
-                shiftMatrix[13] = 0.5f - 0.5f / zoom - t / zoom
+                shiftMatrix[0] = 1f / z
+                shiftMatrix[5] = 1f / z
+                shiftMatrix[12] = 0.5f - 0.5f / z - s / z
+                shiftMatrix[13] = 0.5f - 0.5f / z - t / z
                 GlMatrix.multiplyMM(finalMatrix, 0, outMatrix, 0, shiftMatrix, 0)
                 drawQuad(o, frameNs)
             }
@@ -249,7 +250,7 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
 
     // Measures how far the picture jumped since the last frame, and slides it back by most of that jump. The slide
     // then relaxes towards zero, so slow, deliberate movement still gets through and only quick shake is cancelled.
-    private fun follow(frameNs: Long) {
+    private fun follow(frameNs: Long, z: Float) {
         val est = estimator ?: return
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
         GLES20.glViewport(0, 0, smallW, smallH)
@@ -268,7 +269,7 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
         val dt = if (lastFrameNs == 0L) 0.033 else ((frameNs - lastFrameNs) * 1e-9).coerceIn(0.001, 0.2)
         lastFrameNs = frameNs
         val keep = exp(-dt / TAU).toFloat()
-        val limit = (ZOOM - 1f) / 2f // beyond this the edge of the camera picture would show
+        val limit = (z - 1f) / 2f // beyond this the edge of the camera picture would show
         fixS = max(-limit, min(limit, keep * (fixS - motion[0] / smallW)))
         fixT = max(-limit, min(limit, keep * (fixT - motion[1] / smallH)))
     }
