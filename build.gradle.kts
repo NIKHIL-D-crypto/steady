@@ -14,7 +14,8 @@ android {
         versionCode = 1
         versionName = "0.1"
     }
-    // shortcut: debug-signed APK for sideloading, add a release keystore before Google Play.
+    // Same key every build, so a new APK installs over the old one. Debug only: never use it for Google Play.
+    signingConfigs.getByName("debug").storeFile = file("debug.keystore")
 }
 
 dependencies {
