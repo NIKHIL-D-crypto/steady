@@ -19,10 +19,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executor
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import android.opengl.Matrix as GlMatrix
 
 // TAU is how slowly the "steady path" follows the real one (bigger = steadier but lags slow pans).
@@ -32,44 +34,66 @@ private const val SMALL = 160 // long side, in pixels, of the tiny picture we me
 private const val RANGE = 12  // biggest jump between two frames the measurement looks for, in those pixels
 
 // Measures how far the picture moved between two tiny grey frames, by sliding their row and column brightness
-// profiles against each other. Cheap enough for any phone; it only sees sideways and up/down movement.
+// profiles against each other. Cheap enough for any phone. It sees sideways and up/down movement, and roll (turning
+// about the lens) from the left and right halves moving up/down by different amounts.
 class ShiftEstimator(private val w: Int, private val h: Int) {
     private val cols = FloatArray(w - 1)
     private val rows = FloatArray(h - 1)
     private val prevCols = FloatArray(w - 1)
     private val prevRows = FloatArray(h - 1)
+    private val rowsL = FloatArray(h - 1)
+    private val rowsR = FloatArray(h - 1)
+    private val prevRowsL = FloatArray(h - 1)
+    private val prevRowsR = FloatArray(h - 1)
     private var hasPrev = false
 
     fun reset() {
         hasPrev = false
     }
 
-    // rgba holds w*h pixels, bottom row first. out[0] = movement to the right, out[1] = movement up, in pixels.
+    // rgba holds w*h pixels, bottom row first. out[0] = movement to the right, out[1] = movement up, in pixels;
+    // out[2] = roll, anticlockwise, in radians.
     fun estimate(rgba: ByteBuffer, out: FloatArray) {
         out[0] = 0f
         out[1] = 0f
+        out[2] = 0f
         val colSum = IntArray(w)
         val rowSum = IntArray(h)
+        val leftSum = IntArray(h)
         for (y in 0 until h) {
             for (x in 0 until w) {
                 val v = rgba.get((y * w + x) * 4).toInt() and 0xFF
                 colSum[x] += v
                 rowSum[y] += v
+                if (x < w / 2) leftSum[y] += v
             }
         }
         // Differences between neighbours keep the edges and drop overall brightness, so exposure changes matter less.
         for (x in 0 until w - 1) cols[x] = (colSum[x + 1] - colSum[x]).toFloat()
-        for (y in 0 until h - 1) rows[y] = (rowSum[y + 1] - rowSum[y]).toFloat()
+        for (y in 0 until h - 1) {
+            rows[y] = (rowSum[y + 1] - rowSum[y]).toFloat()
+            // Halves count double, so the "is there enough detail" test treats a half like a whole frame.
+            rowsL[y] = 2f * (leftSum[y + 1] - leftSum[y])
+            rowsR[y] = 2f * ((rowSum[y + 1] - leftSum[y + 1]) - (rowSum[y] - leftSum[y]))
+        }
         if (hasPrev) {
-            out[0] = shift(cols, prevCols)
-            out[1] = shift(rows, prevRows)
+            out[0] = orZero(shift(cols, prevCols))
+            out[1] = orZero(shift(rows, prevRows))
+            // Right half rising while the left half sinks = the picture turned anticlockwise. Unsure about either: 0.
+            val left = shift(rowsL, prevRowsL)
+            val right = shift(rowsR, prevRowsR)
+            if (!left.isNaN() && !right.isNaN()) out[2] = (right - left) / (w / 2f)
         }
         cols.copyInto(prevCols)
         rows.copyInto(prevRows)
+        rowsL.copyInto(prevRowsL)
+        rowsR.copyInto(prevRowsR)
         hasPrev = true
     }
 
-    // How far (in samples, + = towards higher index) the content of prev has moved to give cur. 0 when unsure.
+    private fun orZero(v: Float) = if (v.isNaN()) 0f else v
+
+    // How far (in samples, + = towards higher index) the content of prev has moved to give cur. NaN when unsure.
     private fun shift(cur: FloatArray, prev: FloatArray): Float {
         val n = cur.size
         val cost = FloatArray(2 * RANGE + 1)
@@ -93,7 +117,7 @@ class ShiftEstimator(private val w: Int, private val h: Int) {
         }
         val mean = total / cost.size
         // A flat picture, or no clear winner among the candidates: better to say "no movement" than to guess.
-        if (mean < 20f || mean - best < 0.35f * mean) return 0f
+        if (mean < 20f || mean - best < 0.35f * mean) return Float.NaN
         val k = bestS + RANGE
         if (k in 1 until cost.size - 1) {
             val a = cost[k - 1]
@@ -159,9 +183,10 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
     private val outMatrix = FloatArray(16)
     private val shiftMatrix = FloatArray(16)
     private val finalMatrix = FloatArray(16)
-    private val motion = FloatArray(2)
+    private val motion = FloatArray(3)
     private var fixS = 0f // how far the picture is currently slid, as a fraction of its width
     private var fixT = 0f // ... and of its height (up is positive)
+    private var fixR = 0f // how far it is currently turned, in radians (anticlockwise is positive)
     private var lastFrameNs = 0L
     private var frames = 0
     private var windowStartNs = 0L
@@ -219,6 +244,7 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
                 resetPending = false
                 fixS = 0f
                 fixT = 0f
+                fixR = 0f
                 lastFrameNs = 0L
                 estimator?.reset()
             }
@@ -232,12 +258,19 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
                 }
                 val s = if (enabled) fixS else 0f
                 val t = if (enabled) fixT else 0f
-                // Texture coordinates run opposite to the picture, so this zooms about the centre and slides by (s, t).
+                val r = if (enabled) fixR else 0f
+                // Texture coordinates run opposite to the picture, so this zooms and turns about the centre and slides
+                // by (s, t). The turn uses the picture's real proportions, so it is a true rotation, not a skew.
+                val aspect = o.width.toFloat() / o.height
+                val c = cos(r) / z
+                val sn = sin(r) / z
                 GlMatrix.setIdentityM(shiftMatrix, 0)
-                shiftMatrix[0] = 1f / z
-                shiftMatrix[5] = 1f / z
-                shiftMatrix[12] = 0.5f - 0.5f / z - s / z
-                shiftMatrix[13] = 0.5f - 0.5f / z - t / z
+                shiftMatrix[0] = c
+                shiftMatrix[1] = -sn * aspect
+                shiftMatrix[4] = sn / aspect
+                shiftMatrix[5] = c
+                shiftMatrix[12] = 0.5f - 0.5f * (c + sn / aspect) - s / z
+                shiftMatrix[13] = 0.5f - 0.5f * (c - sn * aspect) - t / z
                 GlMatrix.multiplyMM(finalMatrix, 0, outMatrix, 0, shiftMatrix, 0)
                 drawQuad(o, frameNs)
             }
@@ -252,6 +285,8 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
     // then relaxes towards zero, so slow, deliberate movement still gets through and only quick shake is cancelled.
     private fun follow(frameNs: Long, z: Float) {
         val est = estimator ?: return
+        // Measure on our own 1x1 surface, never on an output's, which may already be gone.
+        EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
         GLES20.glViewport(0, 0, smallW, smallH)
         GLES20.glUseProgram(greyProgram)
@@ -269,9 +304,16 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
         val dt = if (lastFrameNs == 0L) 0.033 else ((frameNs - lastFrameNs) * 1e-9).coerceIn(0.001, 0.2)
         lastFrameNs = frameNs
         val keep = exp(-dt / TAU).toFloat()
-        val limit = (z - 1f) / 2f // beyond this the edge of the camera picture would show
-        fixS = max(-limit, min(limit, keep * (fixS - motion[0] / smallW)))
-        fixT = max(-limit, min(limit, keep * (fixT - motion[1] / smallH)))
+        // Roll may use up to half the crop room; turning costs the most room along the picture's long side.
+        val rollLimit = (z - 1f) / 2f * min(smallW, smallH) / max(smallW, smallH)
+        fixR = max(-rollLimit, min(rollLimit, keep * (fixR - motion[2])))
+        // What is left for sliding; beyond this the edge of the camera picture would show.
+        val c = cos(fixR)
+        val sn = abs(sin(fixR))
+        val limitS = (z - c - sn * smallH / smallW) / 2f
+        val limitT = (z - c - sn * smallW / smallH) / 2f
+        fixS = max(-limitS, min(limitS, keep * (fixS - motion[0] / smallW)))
+        fixT = max(-limitT, min(limitT, keep * (fixT - motion[1] / smallH)))
     }
 
     private fun bindQuad(pos: Int, tex: Int) {
@@ -305,8 +347,8 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
         if (now - windowStartNs >= 1_000_000_000L) {
             val fps = frames * 1e9 / (now - windowStartNs)
             onMetrics(
-                "Steady stage: %.0f fps | shake %+.1f,%+.1f | slide %+.1f%%,%+.1f%%"
-                    .format(fps, motion[0], motion[1], fixS * 100, fixT * 100)
+                "Steady stage: %.0f fps | shake %+.1f,%+.1f | slide %+.1f%%,%+.1f%% | roll %+.2f°"
+                    .format(fps, motion[0], motion[1], fixS * 100, fixT * 100, Math.toDegrees(fixR.toDouble()))
             )
             frames = 0
             windowStartNs = now
@@ -409,8 +451,13 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
         handler.post {
             if (display != EGL14.EGL_NO_DISPLAY) {
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                outs.forEach { EGL14.eglDestroySurface(display, it.eglSurface) }
+                outs.forEach {
+                    EGL14.eglDestroySurface(display, it.eglSurface)
+                    it.output.close() // tells CameraX we are done with it
+                }
                 outs.clear()
+                current?.release()
+                current = null
                 EGL14.eglDestroySurface(display, pbuffer)
                 EGL14.eglDestroyContext(display, context)
                 EGL14.eglTerminate(display)

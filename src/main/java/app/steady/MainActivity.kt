@@ -144,6 +144,12 @@ class MainActivity : ComponentActivity() {
         askPermissions.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
     }
 
+    // Leaving the app (Home, lock, close) ends the recording cleanly, so the file is always finished and saved.
+    override fun onStop() {
+        recording?.stop()
+        super.onStop()
+    }
+
     override fun onDestroy() {
         processor?.release()
         super.onDestroy()
