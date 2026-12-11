@@ -20,6 +20,7 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraEffect
 import androidx.camera.core.CameraSelector
@@ -59,6 +60,21 @@ class MainActivity : ComponentActivity() {
     private var stabLine = ""
     private var metrics = ""
     private var message = ""
+    private val analyzer by lazy { ShakeAnalyzer(this) }
+    private lateinit var importButton: Button
+
+    // Imported videos: pick one, then measure its shake (step 1; saving a steadied copy comes next).
+    private val pickVideo =
+        registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            if (uri == null) return@registerForActivityResult
+            importButton.isEnabled = false
+            showStatus("Measuring video…")
+            val startMs = System.currentTimeMillis()
+            analyzer.start(uri) { shake, error ->
+                importButton.isEnabled = true
+                showStatus(if (shake == null) "Import failed: $error" else describe(shake, System.currentTimeMillis() - startMs))
+            }
+        }
 
     private val askPermissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
@@ -115,11 +131,24 @@ class MainActivity : ComponentActivity() {
             })
         }
         setCrop(cropPct)
+        importButton = Button(this).apply {
+            text = "IMPORT"
+            setOnClickListener {
+                pickVideo.launch(
+                    PickVisualMediaRequest.Builder().setMediaType(ActivityResultContracts.PickVisualMedia.VideoOnly).build()
+                )
+            }
+        }
         setContentView(FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             fitsSystemWindows = true
             addView(previewView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            addView(status, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP))
+            val statusLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP)
+            statusLp.marginEnd = (100 * resources.displayMetrics.density).toInt() // room for IMPORT
+            addView(status, statusLp)
+            val importLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END)
+            importLp.marginEnd = 24
+            addView(importButton, importLp)
             val recLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             recLp.bottomMargin = 48
             addView(recButton, recLp)
@@ -151,6 +180,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        analyzer.cancel()
         processor?.release()
         super.onDestroy()
     }
@@ -160,6 +190,17 @@ class MainActivity : ComponentActivity() {
         val lines = if (showInfo) listOf(stabLine, metrics, message) else listOf(message)
         status.text = lines.filter { it.isNotEmpty() }.joinToString("\n")
         status.visibility = if (status.text.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    // One-line summary of an imported video's measured shake.
+    private fun describe(shake: Shake, tookMs: Long): String {
+        val n = shake.timesUs.size
+        if (n == 0) return "Import: no video frames found."
+        val avg = (0 until n).sumOf { kotlin.math.hypot(shake.dx[it], shake.dy[it]).toDouble() } / n
+        val maxRoll = shake.roll.maxOf { kotlin.math.abs(it) }
+        return "Measured %d frames in %.1f s (%.0f fps) | avg shake %.2f px | max roll %.2f°".format(
+            n, tookMs / 1000.0, n * 1000.0 / maxOf(1L, tookMs), avg, Math.toDegrees(maxRoll.toDouble())
+        )
     }
 
     private fun showStatus(msg: String) {

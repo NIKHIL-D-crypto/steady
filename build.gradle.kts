@@ -25,4 +25,6 @@ dependencies {
     implementation("androidx.camera:camera-video:$camerax")
     implementation("androidx.camera:camera-view:$camerax")
     implementation("androidx.activity:activity:1.10.1")
+    // Decodes and re-encodes imported videos (also brings Media3's effects and Guava).
+    implementation("androidx.media3:media3-transformer:1.11.1")
 }
