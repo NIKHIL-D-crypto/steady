@@ -30,7 +30,7 @@ import android.opengl.Matrix as GlMatrix
 // TAU is how slowly the "steady path" follows the real one (bigger = steadier but lags slow pans).
 // shortcut: fixed, make it a setting if the crop slider alone is not enough.
 private const val TAU = 0.5
-private const val SMALL = 160 // long side, in pixels, of the tiny picture we measure motion on
+internal const val SMALL = 160 // long side, in pixels, of the tiny picture we measure motion on
 private const val RANGE = 12  // biggest jump between two frames the measurement looks for, in those pixels
 
 // Measures how far the picture moved between two tiny grey frames, by sliding their row and column brightness
