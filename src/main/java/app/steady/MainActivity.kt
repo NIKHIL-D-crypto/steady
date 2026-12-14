@@ -12,6 +12,9 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.View
+import android.os.Handler
+import android.os.Looper
+import android.widget.ProgressBar
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
@@ -64,41 +67,92 @@ class MainActivity : ComponentActivity() {
     private val renderer by lazy { VideoRenderer(this) }
     private lateinit var importButton: Button
 
+    private var importing = false
+    private var phase = ""
+    private var progressSource: (() -> Int)? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private lateinit var importBar: ProgressBar
+
     // Imported videos: pick one, measure its shake, then render a steadied copy into Movies/Steady.
     private val pickVideo =
         registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-            if (uri == null) return@registerForActivityResult
-            importButton.isEnabled = false
-            showStatus("Measuring video…")
-            val startMs = System.currentTimeMillis()
-            analyzer.start(uri) { shake, error ->
-                if (shake == null || shake.timesUs.isEmpty()) {
-                    importButton.isEnabled = true
-                    showStatus("Import failed: ${if (shake == null) error else "no video frames found"}")
+            if (uri != null) startImport(uri)
+        }
+
+    private val pollProgress = object : Runnable {
+        override fun run() {
+            val percent = progressSource?.invoke() ?: return
+            if (percent >= 0) {
+                importBar.progress = percent
+                showStatus("$phase $percent%")
+            }
+            handler.postDelayed(this, 500)
+        }
+    }
+
+    // While importing, the IMPORT button becomes CANCEL and the bar at the top shows the current phase.
+    private fun setImporting(on: Boolean) {
+        importing = on
+        importButton.isEnabled = true
+        importButton.text = if (on) "CANCEL" else "IMPORT"
+        importBar.visibility = if (on) View.VISIBLE else View.GONE
+        if (!on) startPhase("", null)
+    }
+
+    private fun startPhase(name: String, source: (() -> Int)?) {
+        phase = name
+        progressSource = source
+        importBar.progress = 0
+        handler.removeCallbacks(pollProgress)
+        if (source != null) {
+            showStatus("$name 0%")
+            handler.post(pollProgress)
+        }
+    }
+
+    private fun cancelImport() {
+        analyzer.cancel()
+        renderer.cancel()
+        setImporting(false)
+        showStatus("Import cancelled.")
+    }
+
+    private fun startImport(uri: android.net.Uri) {
+        setImporting(true)
+        val startMs = System.currentTimeMillis()
+        startPhase("Measuring video…") { analyzer.percent() }
+        analyzer.start(uri) { shake, error ->
+            if (!importing) return@start
+            if (shake == null || shake.timesUs.isEmpty()) {
+                setImporting(false)
+                showStatus("Import failed: ${if (shake == null) error else "no video frames found"}")
+                return@start
+            }
+            val summary = describe(shake, System.currentTimeMillis() - startMs)
+            startPhase("Steadying video…") { renderer.percent() }
+            val plan = planCorrections(shake, 1f + cropPct / 100f)
+            renderer.start(uri, plan) { file, renderError ->
+                if (!importing) return@start
+                if (file == null) {
+                    setImporting(false)
+                    showStatus("Import failed: $renderError")
                     return@start
                 }
-                val summary = describe(shake, System.currentTimeMillis() - startMs)
-                showStatus("Steadying video…\n$summary")
-                val plan = planCorrections(shake, 1f + cropPct / 100f)
-                renderer.start(uri, plan) { file, renderError ->
-                    if (file == null) {
-                        importButton.isEnabled = true
-                        showStatus("Import failed: $renderError")
-                        return@start
+                startPhase("Saving…", null)
+                showStatus("Saving…")
+                importButton.isEnabled = false // too late to cancel
+                val name = "STEADY_" + System.currentTimeMillis() + ".mp4"
+                Thread {
+                    val ok = saveToMovies(this, file, name)
+                    file.delete()
+                    runOnUiThread {
+                        setImporting(false)
+                        showStatus(if (ok) "Saved $name to Movies/Steady\n$summary" else "Saving failed")
                     }
-                    showStatus("Saving…")
-                    val name = "STEADY_" + System.currentTimeMillis() + ".mp4"
-                    Thread {
-                        val ok = saveToMovies(this, file, name)
-                        file.delete()
-                        runOnUiThread {
-                            importButton.isEnabled = true
-                            showStatus(if (ok) "Saved $name to Movies/Steady\n$summary" else "Saving failed")
-                        }
-                    }.start()
-                }
+                }.start()
             }
         }
+    }
 
     private val askPermissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
@@ -158,10 +212,15 @@ class MainActivity : ComponentActivity() {
         importButton = Button(this).apply {
             text = "IMPORT"
             setOnClickListener {
-                pickVideo.launch(
+                if (importing) cancelImport()
+                else pickVideo.launch(
                     PickVisualMediaRequest.Builder().setMediaType(ActivityResultContracts.PickVisualMedia.VideoOnly).build()
                 )
             }
+        }
+        importBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
         }
         setContentView(FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -169,7 +228,9 @@ class MainActivity : ComponentActivity() {
             addView(previewView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             val statusLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP)
             statusLp.marginEnd = (100 * resources.displayMetrics.density).toInt() // room for IMPORT
+            statusLp.topMargin = (10 * resources.displayMetrics.density).toInt() // room for the progress bar
             addView(status, statusLp)
+            addView(importBar, FrameLayout.LayoutParams(MATCH_PARENT, (8 * resources.displayMetrics.density).toInt(), Gravity.TOP))
             val importLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END)
             importLp.marginEnd = 24
             addView(importButton, importLp)
@@ -206,6 +267,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         analyzer.cancel()
         renderer.cancel()
+        handler.removeCallbacksAndMessages(null)
         processor?.release()
         super.onDestroy()
     }

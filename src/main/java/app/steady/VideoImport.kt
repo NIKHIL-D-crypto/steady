@@ -20,6 +20,7 @@ import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExperimentalAnalyzerModeFactory
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -38,6 +39,14 @@ class Shake(
     val timesUs: LongArray, val dx: FloatArray, val dy: FloatArray, val roll: FloatArray,
     val smallW: Int, val smallH: Int,
 )
+
+// Percent done (0-100) of a running Transformer, or -1 when not known yet. Call from the main thread.
+@OptIn(UnstableApi::class)
+private fun percentDone(t: Transformer?): Int {
+    if (t == null) return -1
+    val holder = ProgressHolder()
+    return if (t.getProgress(holder) == Transformer.PROGRESS_STATE_AVAILABLE) holder.progress else -1
+}
 
 // What to do to each frame of an imported video. fs/ft: move the picture right/up by this fraction of its width/height;
 // fr: turn it anticlockwise by this many radians; zoom: enlarge it by this factor, which hides the empty edges.
@@ -142,6 +151,8 @@ class VideoRenderer(private val context: Context) {
         t.start(item, out.path)
     }
 
+    fun percent() = percentDone(transformer)
+
     fun cancel() {
         transformer?.cancel()
         transformer = null
@@ -200,6 +211,8 @@ class ShakeAnalyzer(private val context: Context) {
         // Analyzer mode writes no file, but Media3 still wants a path.
         t.start(item, File(context.cacheDir, "analysis.mp4").path)
     }
+
+    fun percent() = percentDone(transformer)
 
     fun cancel() {
         transformer?.cancel()
