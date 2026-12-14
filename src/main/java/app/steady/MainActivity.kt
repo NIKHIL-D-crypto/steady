@@ -61,9 +61,10 @@ class MainActivity : ComponentActivity() {
     private var metrics = ""
     private var message = ""
     private val analyzer by lazy { ShakeAnalyzer(this) }
+    private val renderer by lazy { VideoRenderer(this) }
     private lateinit var importButton: Button
 
-    // Imported videos: pick one, then measure its shake (step 1; saving a steadied copy comes next).
+    // Imported videos: pick one, measure its shake, then render a steadied copy into Movies/Steady.
     private val pickVideo =
         registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
             if (uri == null) return@registerForActivityResult
@@ -71,8 +72,31 @@ class MainActivity : ComponentActivity() {
             showStatus("Measuring video…")
             val startMs = System.currentTimeMillis()
             analyzer.start(uri) { shake, error ->
-                importButton.isEnabled = true
-                showStatus(if (shake == null) "Import failed: $error" else describe(shake, System.currentTimeMillis() - startMs))
+                if (shake == null || shake.timesUs.isEmpty()) {
+                    importButton.isEnabled = true
+                    showStatus("Import failed: ${if (shake == null) error else "no video frames found"}")
+                    return@start
+                }
+                val summary = describe(shake, System.currentTimeMillis() - startMs)
+                showStatus("Steadying video…\n$summary")
+                val plan = planCorrections(shake, 1f + cropPct / 100f)
+                renderer.start(uri, plan) { file, renderError ->
+                    if (file == null) {
+                        importButton.isEnabled = true
+                        showStatus("Import failed: $renderError")
+                        return@start
+                    }
+                    showStatus("Saving…")
+                    val name = "STEADY_" + System.currentTimeMillis() + ".mp4"
+                    Thread {
+                        val ok = saveToMovies(this, file, name)
+                        file.delete()
+                        runOnUiThread {
+                            importButton.isEnabled = true
+                            showStatus(if (ok) "Saved $name to Movies/Steady\n$summary" else "Saving failed")
+                        }
+                    }.start()
+                }
             }
         }
 
@@ -181,6 +205,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         analyzer.cancel()
+        renderer.cancel()
         processor?.release()
         super.onDestroy()
     }

@@ -312,8 +312,8 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
         val sn = abs(sin(fixR))
         val limitS = (z - c - sn * smallH / smallW) / 2f
         val limitT = (z - c - sn * smallW / smallH) / 2f
-        fixS = max(-limitS, min(limitS, keep * (fixS - motion[0] / smallW)))
-        fixT = max(-limitT, min(limitT, keep * (fixT - motion[1] / smallH)))
+        fixS = max(-limitS, min(limitS, keep * (fixS - z * motion[0] / smallW)))
+        fixT = max(-limitT, min(limitT, keep * (fixT - z * motion[1] / smallH)))
     }
 
     private fun bindQuad(pos: Int, tex: Int) {

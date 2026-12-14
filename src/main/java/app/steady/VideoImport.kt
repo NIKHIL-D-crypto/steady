@@ -1,7 +1,10 @@
 package app.steady
 
+import android.content.ContentValues
 import android.content.Context
+import android.graphics.Matrix
 import android.net.Uri
+import android.provider.MediaStore
 import androidx.annotation.OptIn
 import androidx.media3.common.GlTextureInfo
 import androidx.media3.common.MediaItem
@@ -10,6 +13,7 @@ import androidx.media3.common.util.GlRect
 import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.ByteBufferGlEffect
+import androidx.media3.effect.MatrixTransformation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.Effects
@@ -21,8 +25,12 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import java.io.File
 import java.nio.ByteBuffer
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 // The shake measured in one imported video. Per frame, since the previous one: movement right (dx) and up (dy) in
 // pixels of the small measuring picture (smallW x smallH), and roll in radians, anticlockwise.
@@ -31,8 +39,138 @@ class Shake(
     val smallW: Int, val smallH: Int,
 )
 
+// What to do to each frame of an imported video. fs/ft: move the picture right/up by this fraction of its width/height;
+// fr: turn it anticlockwise by this many radians; zoom: enlarge it by this factor, which hides the empty edges.
+class Plan(
+    val timesUs: LongArray, val fs: FloatArray, val ft: FloatArray, val fr: FloatArray,
+    val zoom: Float, val aspect: Float,
+) {
+    // The 3x3 matrix (row by row) Media3 wants, for the frame nearest this time. It acts on points of the picture in
+    // -1..1 coordinates: turn (with the picture's real proportions, so it is a true rotation), enlarge, then move.
+    fun matrixValues(presentationTimeUs: Long, v: FloatArray) {
+        var lo = 0
+        var hi = timesUs.size - 1
+        while (lo < hi) {
+            val mid = (lo + hi) / 2
+            if (timesUs[mid] < presentationTimeUs) lo = mid + 1 else hi = mid
+        }
+        if (lo > 0 && presentationTimeUs - timesUs[lo - 1] < timesUs[lo] - presentationTimeUs) lo--
+        val c = cos(fr[lo]) * zoom
+        val s = sin(fr[lo]) * zoom
+        v[0] = c; v[1] = -s / aspect; v[2] = 2f * fs[lo]
+        v[3] = s * aspect; v[4] = c; v[5] = 2f * ft[lo]
+        v[6] = 0f; v[7] = 0f; v[8] = 1f
+    }
+}
+
+// Offline smoothing: each frame is steadied against the average position of the frames within windowSec before and
+// after it, which the live camera cannot do. Limits are the same as live: roll may use up to half the crop room.
+fun planCorrections(shake: Shake, zoom: Float, windowSec: Float = 0.5f): Plan {
+    val n = shake.timesUs.size
+    val w = shake.smallW.toFloat()
+    val h = shake.smallH.toFloat()
+    val x = DoubleArray(n)
+    val y = DoubleArray(n)
+    val r = DoubleArray(n)
+    for (i in 1 until n) { // where the picture has drifted to, adding up every frame's movement
+        x[i] = x[i - 1] + shake.dx[i]
+        y[i] = y[i - 1] + shake.dy[i]
+        r[i] = r[i - 1] + shake.roll[i]
+    }
+    val fps = if (n > 1) (n - 1) * 1e6 / (shake.timesUs[n - 1] - shake.timesUs[0]) else 30.0
+    val half = max(1, (windowSec * fps).roundToInt())
+    fun smooth(a: DoubleArray): DoubleArray {
+        val sum = DoubleArray(n + 1)
+        for (i in 0 until n) sum[i + 1] = sum[i] + a[i]
+        return DoubleArray(n) {
+            val from = max(0, it - half)
+            val to = min(n - 1, it + half)
+            (sum[to + 1] - sum[from]) / (to - from + 1)
+        }
+    }
+    val sx = smooth(x)
+    val sy = smooth(y)
+    val sr = smooth(r)
+    val rollLimit = (zoom - 1f) / 2f * min(w, h) / max(w, h)
+    val fs = FloatArray(n)
+    val ft = FloatArray(n)
+    val fr = FloatArray(n)
+    for (i in 0 until n) {
+        fr[i] = ((sr[i] - r[i]).toFloat()).coerceIn(-rollLimit, rollLimit)
+        val c = cos(fr[i])
+        val sn = abs(sin(fr[i]))
+        // Beyond these the empty edge of the picture would show; 10% kept spare because the sum is approximate.
+        val limitS = 0.9f * (zoom - c - sn * h / w) / 2f
+        val limitT = 0.9f * (zoom - c - sn * w / h) / 2f
+        // Enlarging also enlarges the shake, so the move must be zoom times bigger to cancel it.
+        fs[i] = (zoom * (sx[i] - x[i]) / w).toFloat().coerceIn(-limitS, limitS)
+        ft[i] = (zoom * (sy[i] - y[i]) / h).toFloat().coerceIn(-limitT, limitT)
+    }
+    return Plan(shake.timesUs, fs, ft, fr, zoom, w / h)
+}
+
+// Second half: Media3 decodes the video again, moves each frame as the Plan says, re-encodes it and keeps the audio.
+@OptIn(UnstableApi::class)
+class VideoRenderer(private val context: Context) {
+    private var transformer: Transformer? = null
+
+    // onDone runs on the thread that called start (the main thread): the finished file, or null and an error message.
+    fun start(uri: Uri, plan: Plan, onDone: (File?, String) -> Unit) {
+        val out = File(context.cacheDir, "steady_out.mp4")
+        out.delete()
+        val values = FloatArray(9)
+        val matrix = Matrix()
+        val item = EditedMediaItem.Builder(MediaItem.fromUri(uri))
+            .setEffects(Effects(emptyList(), listOf(MatrixTransformation { timeUs ->
+                plan.matrixValues(timeUs, values)
+                matrix.setValues(values)
+                matrix
+            })))
+            .build()
+        val t = Transformer.Builder(context).addListener(object : Transformer.Listener {
+            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                transformer = null
+                onDone(out, "")
+            }
+
+            override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
+                transformer = null
+                onDone(null, exportException.message ?: "unknown error")
+            }
+        }).build()
+        transformer = t
+        t.start(item, out.path)
+    }
+
+    fun cancel() {
+        transformer?.cancel()
+        transformer = null
+    }
+}
+
+// Copies a finished video into Movies/Steady, where the gallery finds it. Blocks while copying: call off the main thread.
+fun saveToMovies(context: Context, file: File, name: String): Boolean {
+    val values = ContentValues().apply {
+        put(MediaStore.Video.Media.DISPLAY_NAME, name)
+        put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+        put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Steady")
+        put(MediaStore.Video.Media.IS_PENDING, 1)
+    }
+    val resolver = context.contentResolver
+    val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+    val copied = resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } } != null
+    if (!copied) {
+        resolver.delete(uri, null, null)
+        return false
+    }
+    values.clear()
+    values.put(MediaStore.Video.Media.IS_PENDING, 0)
+    resolver.update(uri, values, null, null)
+    return true
+}
+
 // First half of stabilizing an imported video: Media3 decodes it (writing nothing) and every frame goes through
-// the same ShiftEstimator the live camera uses. Rendering the steadied copy is the next step.
+// the same ShiftEstimator the live camera uses.
 @OptIn(UnstableApi::class, ExperimentalApi::class)
 class ShakeAnalyzer(private val context: Context) {
     private var transformer: Transformer? = null
