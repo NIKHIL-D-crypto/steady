@@ -10,7 +10,10 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.os.Bundle
 import android.provider.MediaStore
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.os.Handler
 import android.os.Looper
@@ -22,11 +25,14 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraEffect
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -54,6 +60,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var stabButton: Button
     private lateinit var cropLabel: TextView
     private lateinit var cropBar: SeekBar
+    private lateinit var lightLabel: TextView
+    private lateinit var lightBar: SeekBar
+    private var camera: Camera? = null
     private var showInfo = false // shortcut: resets each launch, save it if you want it remembered
     private var cropPct = 10 // shortcut: resets each launch, save it if you want it remembered
     private lateinit var video: VideoCapture<Recorder>
@@ -209,6 +218,23 @@ class MainActivity : ComponentActivity() {
             })
         }
         setCrop(cropPct)
+        lightLabel = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setPadding(24, 0, 0, 0)
+        }
+        lightBar = SeekBar(this).apply {
+            isEnabled = false // until the camera says it can
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                    if (fromUser) camera?.cameraControl?.setExposureCompensationIndex(value)
+                    showLight(value)
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) {}
+                override fun onStopTrackingTouch(bar: SeekBar) {}
+            })
+        }
+        showLight(0)
+        watchGestures()
         importButton = Button(this).apply {
             text = "IMPORT"
             setOnClickListener {
@@ -253,9 +279,24 @@ class MainActivity : ComponentActivity() {
             val cropLp = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)
             cropLp.bottomMargin = 48 + (64 * resources.displayMetrics.density).toInt() // just above the buttons
             addView(cropRow, cropLp)
+            val lightRow = LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(lightLabel)
+                addView(lightBar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            }
+            val lightLp = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)
+            lightLp.bottomMargin = 48 + (104 * resources.displayMetrics.density).toInt() // above the crop row
+            addView(lightRow, lightLp)
         })
         // Audio is optional: if it is denied we still record, silently.
         askPermissions.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+    }
+
+    // Exposure goes back to normal when you leave, so the slider never disagrees with the camera.
+    override fun onPause() {
+        camera?.cameraControl?.setExposureCompensationIndex(0)
+        lightBar.progress = 0
+        super.onPause()
     }
 
     // Leaving the app (Home, lock, close) ends the recording cleanly, so the file is always finished and saved.
@@ -302,6 +343,51 @@ class MainActivity : ComponentActivity() {
         processor?.zoom = 1f + pct / 100f
     }
 
+    private fun showLight(index: Int) {
+        val step = camera?.cameraInfo?.exposureState?.exposureCompensationStep?.toFloat() ?: 0f
+        lightLabel.text = "Light %+.1f".format(index * step)
+    }
+
+    // Pinch to zoom, tap to focus and meter.
+    private fun watchGestures() {
+        val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val cam = camera ?: return true
+                val zoom = cam.cameraInfo.zoomState.value ?: return true
+                val ratio = zoom.zoomRatio * detector.scaleFactor
+                cam.cameraControl.setZoomRatio(ratio.coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio))
+                return true
+            }
+        })
+        val tap = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                focusAt(e.x, e.y)
+                return true
+            }
+        })
+        previewView.setOnTouchListener { _, event ->
+            pinch.onTouchEvent(event)
+            tap.onTouchEvent(event)
+            true
+        }
+    }
+
+    private fun focusAt(x: Float, y: Float) {
+        val cam = camera ?: return
+        // Our stabilizer enlarges the picture about its centre, so the camera sees the touched spot nearer the centre.
+        // shortcut: ignores the small live slide and roll.
+        val z = if (processor?.enabled == true) 1f + cropPct / 100f else 1f
+        val cx = previewView.width / 2f
+        val cy = previewView.height / 2f
+        val point = previewView.meteringPointFactory.createPoint(cx + (x - cx) / z, cy + (y - cy) / z)
+        val result = cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
+        result.addListener({
+            // No answer (a newer tap, or a tap on the black border) says nothing.
+            val ok = runCatching { result.get().isFocusSuccessful }.getOrNull() ?: return@addListener
+            Toast.makeText(this, if (ok) "Focused" else "Could not focus", Toast.LENGTH_SHORT).show()
+        }, mainExecutor)
+    }
+
     private fun showStabButton() {
         stabButton.text = if (processor?.enabled == false) "STAB OFF" else "STAB ON"
     }
@@ -343,7 +429,7 @@ class MainActivity : ComponentActivity() {
             var own: StabilizerProcessor? = null
             try {
                 provider.unbindAll()
-                if (mode == Stab.OWN) {
+                camera = if (mode == Stab.OWN) {
                     val p = StabilizerProcessor { line -> runOnUiThread { metrics = line; render() } }
                     p.zoom = 1f + cropPct / 100f
                     own = p
@@ -365,6 +451,13 @@ class MainActivity : ComponentActivity() {
             }
             processor = own
             video = capture
+            camera?.cameraInfo?.exposureState?.let {
+                lightBar.min = it.exposureCompensationRange.lower
+                lightBar.max = it.exposureCompensationRange.upper
+                lightBar.progress = it.exposureCompensationIndex
+                lightBar.isEnabled = it.isExposureCompensationSupported
+                showLight(it.exposureCompensationIndex)
+            }
             stabLine = "Stabilization: ${mode.label}\n" +
                 "CameraX says: preview=$previewStab, video=$videoStab\n" +
                 hardwareReport() +
