@@ -76,7 +76,8 @@ class MainActivity : ComponentActivity() {
     private var message = ""
     private var powerLine = ""
     private val meter by lazy { PowerMeter(this) }
-    private var preview: Preview? = null
+    private var boundRotation = -1
+    private var ownAllowed = true // false once Steady's stabilizer drew nothing on this phone
     private val analyzer by lazy { ShakeAnalyzer(this) }
     private val renderer by lazy { VideoRenderer(this) }
     private lateinit var importButton: Button
@@ -101,18 +102,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // The preview follows the screen at once; the video waits until no recording is running, so a file never changes shape.
+    // Turning the phone: build the camera again for the new orientation (about half a second of black).
+    // Changing the rotation of a live pipeline left the preview sideways once our own GL step was in it.
     private val displayListener = object : DisplayManager.DisplayListener {
-        override fun onDisplayChanged(displayId: Int) = applyRotation()
+        override fun onDisplayChanged(displayId: Int) = followRotation()
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
     }
 
-    private fun applyRotation() {
+    private fun screenRotation(): Int {
         @Suppress("DEPRECATION")
-        val rotation = windowManager.defaultDisplay.rotation
-        preview?.targetRotation = rotation
-        if (recording == null && ::video.isInitialized) video.targetRotation = rotation
+        return windowManager.defaultDisplay.rotation
+    }
+
+    private fun followRotation() {
+        val provider = cameraProvider ?: return
+        // Never during a recording: the file keeps the shape it started with. Done again when the recording ends.
+        if (recording != null || screenRotation() == boundRotation) return
+        val enabled = processor?.enabled ?: true
+        val zoom = camera?.cameraInfo?.zoomState?.value?.zoomRatio
+        val keep = message
+        processor?.release()
+        processor = null
+        bind(provider)
+        processor?.enabled = enabled
+        showStabButton()
+        showStatus(keep)
+        zoom?.let { camera?.cameraControl?.setZoomRatio(it) }
     }
 
     private val pollProgress = object : Runnable {
@@ -323,7 +339,6 @@ class MainActivity : ComponentActivity() {
         // Audio is optional: if it is denied we still record, silently.
         meter.start("launch")
         handler.post(tickPower)
-        getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, handler)
         askPermissions.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
     }
 
@@ -335,8 +350,15 @@ class MainActivity : ComponentActivity() {
     }
 
     // Leaving the app (Home, lock, close) ends the recording cleanly, so the file is always finished and saved.
+    override fun onStart() {
+        super.onStart()
+        getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, handler)
+        followRotation() // the phone may have been turned while the app was away
+    }
+
     override fun onStop() {
         recording?.stop()
+        getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         super.onStop()
     }
 
@@ -344,7 +366,6 @@ class MainActivity : ComponentActivity() {
         analyzer.cancel()
         renderer.cancel()
         handler.removeCallbacksAndMessages(null)
-        getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         processor?.release()
         super.onDestroy()
     }
@@ -441,8 +462,9 @@ class MainActivity : ComponentActivity() {
     }
 
     // Tries the best stabilizer this phone can run, then steps down if CameraX refuses the combination.
-    private fun bind(provider: ProcessCameraProvider, allowOwn: Boolean = true) {
+    private fun bind(provider: ProcessCameraProvider, allowOwn: Boolean = ownAllowed) {
         cameraProvider = provider
+        boundRotation = screenRotation()
         val selector = CameraSelector.DEFAULT_BACK_CAMERA
         val info = provider.getCameraInfo(selector)
         val previewStab = Preview.getPreviewCapabilities(info).isStabilizationSupported
@@ -463,7 +485,6 @@ class MainActivity : ComponentActivity() {
                 .apply { if (mode == Stab.OS_VIDEO) setVideoStabilizationEnabled(true) }
                 .build()
             preview.setSurfaceProvider(previewView.surfaceProvider)
-            this.preview = preview
             var own: StabilizerProcessor? = null
             try {
                 provider.unbindAll()
@@ -511,6 +532,7 @@ class MainActivity : ComponentActivity() {
                 previewView.postDelayed({
                     if (processor === guarded && guarded.framesDrawn == 0) {
                         guarded.release()
+                        ownAllowed = false
                         try {
                             bind(provider, allowOwn = false)
                             showStatus("Steady's stabilizer drew no picture, so it was switched off.")
@@ -579,7 +601,6 @@ class MainActivity : ComponentActivity() {
             .Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
             .setContentValues(values)
             .build()
-        applyRotation()
         var pending = video.output.prepareRecording(this, output)
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             pending = pending.withAudioEnabled()
@@ -587,7 +608,6 @@ class MainActivity : ComponentActivity() {
         recording = pending.start(mainExecutor) { event ->
             if (event is VideoRecordEvent.Finalize) {
                 recording = null
-                applyRotation()
                 meter.stop()
                 recButton.text = "REC"
                 // The cause is the phone's real reason; it stays on screen so you can screenshot it.
@@ -595,6 +615,7 @@ class MainActivity : ComponentActivity() {
                     if (event.hasError()) "Save failed (error ${event.error}): ${event.cause}\n${meter.line()}"
                     else "Saved to Movies/Steady\n${meter.line()}"
                 )
+                followRotation() // turned during the recording? build the camera for the new orientation now
             }
         }
         recButton.text = "STOP"
