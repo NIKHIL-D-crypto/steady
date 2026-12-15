@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.hardware.display.DisplayManager
 import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
@@ -63,8 +64,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var lightLabel: TextView
     private lateinit var lightBar: SeekBar
     private var camera: Camera? = null
-    private var showInfo = false // shortcut: resets each launch, save it if you want it remembered
-    private var cropPct = 10 // shortcut: resets each launch, save it if you want it remembered
+    private val prefs by lazy { getSharedPreferences("steady", MODE_PRIVATE) }
+    private var showInfo = false
+    private var cropPct = 10
     private lateinit var video: VideoCapture<Recorder>
     private var cameraProvider: ProcessCameraProvider? = null
     private var recording: Recording? = null
@@ -72,6 +74,9 @@ class MainActivity : ComponentActivity() {
     private var stabLine = ""
     private var metrics = ""
     private var message = ""
+    private var powerLine = ""
+    private val meter by lazy { PowerMeter(this) }
+    private var preview: Preview? = null
     private val analyzer by lazy { ShakeAnalyzer(this) }
     private val renderer by lazy { VideoRenderer(this) }
     private lateinit var importButton: Button
@@ -88,6 +93,28 @@ class MainActivity : ComponentActivity() {
             if (uri != null) startImport(uri)
         }
 
+    private val tickPower = object : Runnable {
+        override fun run() {
+            powerLine = meter.line()
+            if (showInfo) render()
+            handler.postDelayed(this, 2000)
+        }
+    }
+
+    // The preview follows the screen at once; the video waits until no recording is running, so a file never changes shape.
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayChanged(displayId: Int) = applyRotation()
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+    }
+
+    private fun applyRotation() {
+        @Suppress("DEPRECATION")
+        val rotation = windowManager.defaultDisplay.rotation
+        preview?.targetRotation = rotation
+        if (recording == null && ::video.isInitialized) video.targetRotation = rotation
+    }
+
     private val pollProgress = object : Runnable {
         override fun run() {
             val percent = progressSource?.invoke() ?: return
@@ -102,6 +129,7 @@ class MainActivity : ComponentActivity() {
     // While importing, the IMPORT button becomes CANCEL and the bar at the top shows the current phase.
     private fun setImporting(on: Boolean) {
         importing = on
+        if (!on) meter.stop()
         importButton.isEnabled = true
         importButton.text = if (on) "CANCEL" else "IMPORT"
         importBar.visibility = if (on) View.VISIBLE else View.GONE
@@ -128,6 +156,7 @@ class MainActivity : ComponentActivity() {
 
     private fun startImport(uri: android.net.Uri) {
         setImporting(true)
+        meter.start("IMPORT")
         val startMs = System.currentTimeMillis()
         startPhase("Measuring video…") { analyzer.percent() }
         analyzer.start(uri) { shake, error ->
@@ -156,7 +185,7 @@ class MainActivity : ComponentActivity() {
                     file.delete()
                     runOnUiThread {
                         setImporting(false)
-                        showStatus(if (ok) "Saved $name to Movies/Steady\n$summary" else "Saving failed")
+                        showStatus(if (ok) "Saved $name to Movies/Steady\n$summary\n${meter.line()}" else "Saving failed")
                     }
                 }.start()
             }
@@ -174,6 +203,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        showInfo = prefs.getBoolean("info", false)
+        cropPct = prefs.getInt("crop", 10)
         // FIT_CENTER shows the whole recorded frame, so the crop stabilization costs is visible.
         previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
         status = TextView(this).apply {
@@ -199,6 +230,7 @@ class MainActivity : ComponentActivity() {
             text = "INFO"
             setOnClickListener {
                 showInfo = !showInfo
+                prefs.edit().putBoolean("info", showInfo).apply()
                 render()
             }
         }
@@ -289,6 +321,9 @@ class MainActivity : ComponentActivity() {
             addView(lightRow, lightLp)
         })
         // Audio is optional: if it is denied we still record, silently.
+        meter.start("launch")
+        handler.post(tickPower)
+        getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, handler)
         askPermissions.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
     }
 
@@ -309,13 +344,14 @@ class MainActivity : ComponentActivity() {
         analyzer.cancel()
         renderer.cancel()
         handler.removeCallbacksAndMessages(null)
+        getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         processor?.release()
         super.onDestroy()
     }
 
     // Diagnostics only when INFO is on; messages (saved, errors) always show.
     private fun render() {
-        val lines = if (showInfo) listOf(stabLine, metrics, message) else listOf(message)
+        val lines = if (showInfo) listOf(stabLine, metrics, powerLine, message) else listOf(message)
         status.text = lines.filter { it.isNotEmpty() }.joinToString("\n")
         status.visibility = if (status.text.isEmpty()) View.GONE else View.VISIBLE
     }
@@ -339,6 +375,7 @@ class MainActivity : ComponentActivity() {
     // More crop gives shake more room to be cancelled, at the cost of a narrower picture.
     private fun setCrop(pct: Int) {
         cropPct = pct
+        prefs.edit().putInt("crop", pct).apply()
         cropLabel.text = "Crop $pct%"
         processor?.zoom = 1f + pct / 100f
     }
@@ -426,6 +463,7 @@ class MainActivity : ComponentActivity() {
                 .apply { if (mode == Stab.OS_VIDEO) setVideoStabilizationEnabled(true) }
                 .build()
             preview.setSurfaceProvider(previewView.surfaceProvider)
+            this.preview = preview
             var own: StabilizerProcessor? = null
             try {
                 provider.unbindAll()
@@ -460,7 +498,7 @@ class MainActivity : ComponentActivity() {
             }
             stabLine = "Stabilization: ${mode.label}\n" +
                 "CameraX says: preview=$previewStab, video=$videoStab\n" +
-                hardwareReport() +
+                hardwareReport() + "\n" + capabilityReport() +
                 (lastError?.let { "\nRefused: ${it.message}" } ?: "")
             stabButton.isEnabled = own != null
             cropBar.isEnabled = own != null
@@ -505,6 +543,26 @@ class MainActivity : ComponentActivity() {
         "Camera hardware: unreadable (${e.message})"
     }
 
+    // What the back camera offers beyond plain video: this decides how far the quality features can go.
+    private fun capabilityReport(): String = try {
+        val cm = getSystemService(CameraManager::class.java)
+        val backs = cm.cameraIdList.map { cm.getCameraCharacteristics(it) }
+            .filter { it.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
+        val main = backs.first()
+        val caps = main.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList() ?: emptyList()
+        fun has(c: Int) = if (c in caps) "yes" else "no"
+        val focus = if ((main.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) > 0f) "yes" else "no"
+        val zoom = camera?.cameraInfo?.zoomState?.value
+        "Capabilities: RAW=${has(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)}, " +
+            "manual exposure=${has(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)} " +
+            "(ISO ${main.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)}), manual focus=$focus, " +
+            "burst=${has(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE)}\n" +
+            "Back cameras: ${backs.size} listed, ${main.physicalCameraIds.size} lenses behind the main one, " +
+            "zoom ${zoom?.minZoomRatio}-${zoom?.maxZoomRatio}x"
+    } catch (e: Exception) {
+        "Capabilities: unreadable (${e.message})"
+    }
+
     private fun toggleRecording() {
         val active = recording
         if (active != null) {
@@ -521,6 +579,7 @@ class MainActivity : ComponentActivity() {
             .Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
             .setContentValues(values)
             .build()
+        applyRotation()
         var pending = video.output.prepareRecording(this, output)
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             pending = pending.withAudioEnabled()
@@ -528,14 +587,17 @@ class MainActivity : ComponentActivity() {
         recording = pending.start(mainExecutor) { event ->
             if (event is VideoRecordEvent.Finalize) {
                 recording = null
+                applyRotation()
+                meter.stop()
                 recButton.text = "REC"
                 // The cause is the phone's real reason; it stays on screen so you can screenshot it.
                 showStatus(
-                    if (event.hasError()) "Save failed (error ${event.error}): ${event.cause}"
-                    else "Saved to Movies/Steady"
+                    if (event.hasError()) "Save failed (error ${event.error}): ${event.cause}\n${meter.line()}"
+                    else "Saved to Movies/Steady\n${meter.line()}"
                 )
             }
         }
         recButton.text = "STOP"
+        meter.start("REC")
     }
 }
