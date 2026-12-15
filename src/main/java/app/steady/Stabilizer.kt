@@ -221,6 +221,7 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
 
     // The tiny grey copy of each frame that the movement is measured on.
     private var fbo = 0
+    private var analysisTex = 0
     private var smallW = 0
     private var smallH = 0
     private var estimator: ShiftEstimator? = null
@@ -305,7 +306,7 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
                 o.output.updateTransformMatrix(outMatrix, texMatrix)
                 if (!measured) {
                     measured = true
-                    if (enabled) follow(frameNs, z)
+                    if (enabled) follow(o, frameNs, z)
                 }
                 val s = if (enabled) fixS else 0f
                 val t = if (enabled) fixT else 0f
@@ -334,10 +335,13 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
 
     // Measures how far the picture jumped since the last frame, and slides it back by most of that jump. The slide
     // then relaxes towards zero, so slow, deliberate movement still gets through and only quick shake is cancelled.
-    private fun follow(frameNs: Long, z: Float) {
-        val est = estimator ?: return
+    private fun follow(o: Out, frameNs: Long, z: Float) {
+        if (estimator == null) return
         // Measure on our own 1x1 surface, never on an output's, which may already be gone.
         EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)
+        // Turning the phone changes the picture's shape (portrait <-> landscape): measure afresh in the new shape.
+        if ((o.width >= o.height) != (smallW >= smallH)) createAnalysis(o.width, o.height)
+        val est = estimator ?: return
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
         GLES20.glViewport(0, 0, smallW, smallH)
         GLES20.glUseProgram(greyProgram)
@@ -407,12 +411,21 @@ class StabilizerProcessor(private val onMetrics: (String) -> Unit) : SurfaceProc
     }
 
     private fun createAnalysis(outW: Int, outH: Int) {
+        if (fbo != 0) { // a rebuild after the phone was turned: drop the old buffer
+            GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
+            GLES20.glDeleteTextures(1, intArrayOf(analysisTex), 0)
+        }
+        fixS = 0f
+        fixT = 0f
+        fixR = 0f
+        lastFrameNs = 0L
         val longSide = max(outW, outH).toFloat()
         smallW = max(16, (outW * SMALL / longSide).roundToInt())
         smallH = max(16, (outH * SMALL / longSide).roundToInt())
         val ids = IntArray(1)
         GLES20.glGenTextures(1, ids, 0)
         val tex = ids[0]
+        analysisTex = tex
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
         GLES20.glTexImage2D(
             GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, smallW, smallH, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
