@@ -81,6 +81,8 @@ class MainActivity : ComponentActivity() {
     private val analyzer by lazy { ShakeAnalyzer(this) }
     private val renderer by lazy { VideoRenderer(this) }
     private lateinit var importButton: Button
+    private lateinit var enhButton: Button
+    private var enhance = Enhance.LIGHT
 
     private var importing = false
     private var phase = ""
@@ -174,6 +176,7 @@ class MainActivity : ComponentActivity() {
         setImporting(true)
         meter.start("IMPORT")
         val startMs = System.currentTimeMillis()
+        val enhanceNow = enhance // the button may be pressed while this runs
         startPhase("Measuring video…") { analyzer.percent() }
         analyzer.start(uri) { shake, error ->
             if (!importing) return@start
@@ -183,9 +186,9 @@ class MainActivity : ComponentActivity() {
                 return@start
             }
             val summary = describe(shake, System.currentTimeMillis() - startMs)
-            startPhase("Steadying video…") { renderer.percent() }
+            startPhase(if (enhanceNow == Enhance.OFF) "Steadying video…" else "Steadying and enhancing video…") { renderer.percent() }
             val plan = planCorrections(shake, 1f + cropPct / 100f)
-            renderer.start(uri, plan) { file, renderError ->
+            renderer.start(uri, plan, enhanceNow) { file, renderError ->
                 if (!importing) return@start
                 if (file == null) {
                     setImporting(false)
@@ -201,7 +204,10 @@ class MainActivity : ComponentActivity() {
                     file.delete()
                     runOnUiThread {
                         setImporting(false)
-                        showStatus(if (ok) "Saved $name to Movies/Steady\n$summary\n${meter.line()}" else "Saving failed")
+                        showStatus(
+                            if (ok) "Saved $name to Movies/Steady\n$summary\nEnhance: ${enhanceNow.label}\n${meter.line()}"
+                            else "Saving failed"
+                        )
                     }
                 }.start()
             }
@@ -221,6 +227,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         showInfo = prefs.getBoolean("info", false)
         cropPct = prefs.getInt("crop", 10)
+        enhance = Enhance.entries.getOrElse(prefs.getInt("enhance", 1)) { Enhance.LIGHT }
         // FIT_CENTER shows the whole recorded frame, so the crop stabilization costs is visible.
         previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
         status = TextView(this).apply {
@@ -292,6 +299,14 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+        enhButton = Button(this).apply {
+            text = "ENH " + enhance.label
+            setOnClickListener {
+                enhance = enhance.next()
+                prefs.edit().putInt("enhance", enhance.ordinal).apply()
+                text = "ENH " + enhance.label
+            }
+        }
         importBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
@@ -301,13 +316,17 @@ class MainActivity : ComponentActivity() {
             fitsSystemWindows = true
             addView(previewView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             val statusLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP)
-            statusLp.marginEnd = (100 * resources.displayMetrics.density).toInt() // room for IMPORT
+            statusLp.marginEnd = (120 * resources.displayMetrics.density).toInt() // room for IMPORT and ENH
             statusLp.topMargin = (10 * resources.displayMetrics.density).toInt() // room for the progress bar
             addView(status, statusLp)
             addView(importBar, FrameLayout.LayoutParams(MATCH_PARENT, (8 * resources.displayMetrics.density).toInt(), Gravity.TOP))
             val importLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END)
             importLp.marginEnd = 24
             addView(importButton, importLp)
+            val enhLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END)
+            enhLp.marginEnd = 24
+            enhLp.topMargin = (44 * resources.displayMetrics.density).toInt() // just under IMPORT
+            addView(enhButton, enhLp)
             val recLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             recLp.bottomMargin = 48
             addView(recButton, recLp)
