@@ -119,14 +119,14 @@ fun planCorrections(shake: Shake, zoom: Float, windowSec: Float = 0.5f): Plan {
     return Plan(shake.timesUs, fs, ft, fr, zoom, w / h)
 }
 
-// Second half: Media3 decodes the video again, moves each frame as the Plan says, cleans it up (Enhance), re-encodes it
+// Second half: Media3 decodes the video again, moves each frame as the Plan says, cleans it up (Enhance), gives it a colour look (Look), re-encodes it
 // and keeps the audio.
 @OptIn(UnstableApi::class)
 class VideoRenderer(private val context: Context) {
     private var transformer: Transformer? = null
 
     // onDone runs on the thread that called start (the main thread): the finished file, or null and an error message.
-    fun start(uri: Uri, plan: Plan, enhance: Enhance, onDone: (File?, String) -> Unit) {
+    fun start(uri: Uri, plan: Plan, enhance: Enhance, look: Look, onDone: (File?, String) -> Unit) {
         val out = File(context.cacheDir, "steady_out.mp4")
         out.delete()
         val values = FloatArray(9)
@@ -139,6 +139,7 @@ class VideoRenderer(private val context: Context) {
         })
         // After the move, so the sharpening also undoes the softness that enlarging adds.
         if (enhance != Enhance.OFF) effects.add(EnhanceEffect(enhance))
+        look.lut()?.let { effects.add(it) }
         val item = EditedMediaItem.Builder(MediaItem.fromUri(uri))
             .setEffects(Effects(emptyList(), effects))
             .build()

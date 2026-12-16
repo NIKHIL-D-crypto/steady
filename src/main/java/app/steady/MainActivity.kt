@@ -83,6 +83,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var importButton: Button
     private lateinit var enhButton: Button
     private var enhance = Enhance.LIGHT
+    private lateinit var lookButton: Button
+    private var look = Look.NONE
 
     private var importing = false
     private var phase = ""
@@ -176,7 +178,8 @@ class MainActivity : ComponentActivity() {
         setImporting(true)
         meter.start("IMPORT")
         val startMs = System.currentTimeMillis()
-        val enhanceNow = enhance // the button may be pressed while this runs
+        val enhanceNow = enhance // the buttons may be pressed while this runs
+        val lookNow = look
         startPhase("Measuring video…") { analyzer.percent() }
         analyzer.start(uri) { shake, error ->
             if (!importing) return@start
@@ -186,9 +189,9 @@ class MainActivity : ComponentActivity() {
                 return@start
             }
             val summary = describe(shake, System.currentTimeMillis() - startMs)
-            startPhase(if (enhanceNow == Enhance.OFF) "Steadying video…" else "Steadying and enhancing video…") { renderer.percent() }
+            startPhase(if (enhanceNow == Enhance.OFF && lookNow == Look.NONE) "Steadying video…" else "Steadying and enhancing video…") { renderer.percent() }
             val plan = planCorrections(shake, 1f + cropPct / 100f)
-            renderer.start(uri, plan, enhanceNow) { file, renderError ->
+            renderer.start(uri, plan, enhanceNow, lookNow) { file, renderError ->
                 if (!importing) return@start
                 if (file == null) {
                     setImporting(false)
@@ -205,7 +208,7 @@ class MainActivity : ComponentActivity() {
                     runOnUiThread {
                         setImporting(false)
                         showStatus(
-                            if (ok) "Saved $name to Movies/Steady\n$summary\nEnhance: ${enhanceNow.label}\n${meter.line()}"
+                            if (ok) "Saved $name to Movies/Steady\n$summary\nEnhance: ${enhanceNow.label}, look: ${lookNow.label}\n${meter.line()}"
                             else "Saving failed"
                         )
                     }
@@ -228,6 +231,7 @@ class MainActivity : ComponentActivity() {
         showInfo = prefs.getBoolean("info", false)
         cropPct = prefs.getInt("crop", 10)
         enhance = Enhance.entries.getOrElse(prefs.getInt("enhance", 1)) { Enhance.LIGHT }
+        look = Look.entries.getOrElse(prefs.getInt("look", 0)) { Look.NONE }
         // FIT_CENTER shows the whole recorded frame, so the crop stabilization costs is visible.
         previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
         status = TextView(this).apply {
@@ -307,6 +311,14 @@ class MainActivity : ComponentActivity() {
                 text = "ENH " + enhance.label
             }
         }
+        lookButton = Button(this).apply {
+            text = "LOOK " + look.label
+            setOnClickListener {
+                look = look.next()
+                prefs.edit().putInt("look", look.ordinal).apply()
+                text = "LOOK " + look.label
+            }
+        }
         importBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
@@ -327,6 +339,10 @@ class MainActivity : ComponentActivity() {
             enhLp.marginEnd = 24
             enhLp.topMargin = (44 * resources.displayMetrics.density).toInt() // just under IMPORT
             addView(enhButton, enhLp)
+            val lookLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END)
+            lookLp.marginEnd = 24
+            lookLp.topMargin = (88 * resources.displayMetrics.density).toInt() // under ENH
+            addView(lookButton, lookLp)
             val recLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             recLp.bottomMargin = 48
             addView(recButton, recLp)
