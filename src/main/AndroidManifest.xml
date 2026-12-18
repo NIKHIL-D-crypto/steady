@@ -5,6 +5,7 @@
 
     <application
         android:label="Steady"
+        android:largeHeap="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <activity
             android:name=".MainActivity"
