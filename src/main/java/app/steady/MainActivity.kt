@@ -11,6 +11,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.os.Bundle
 import android.provider.MediaStore
+import android.util.Size
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -34,6 +35,10 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraEffect
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -84,6 +89,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var enhButton: Button
     private var enhance = Enhance.LIGHT
     private lateinit var lookButton: Button
+    private lateinit var modeButton: Button
+    private var shot = Shot.VIDEO
+    private var photo: ImageCapture? = null
+    private var busy = false // a photo bracket is being taken or merged
     private var look = Look.NONE
 
     private var importing = false
@@ -120,9 +129,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun followRotation() {
-        val provider = cameraProvider ?: return
+        if (cameraProvider == null) return
         // Never during a recording: the file keeps the shape it started with. Done again when the recording ends.
-        if (recording != null || screenRotation() == boundRotation) return
+        if (recording != null || busy || screenRotation() == boundRotation) return
+        rebind()
+    }
+
+    // Builds the camera again (new orientation, or a different mode), keeping STAB on/off and the zoom.
+    private fun rebind() {
+        val provider = cameraProvider ?: return
         val enabled = processor?.enabled ?: true
         val zoom = camera?.cameraInfo?.zoomState?.value?.zoomRatio
         val keep = message
@@ -243,7 +258,7 @@ class MainActivity : ComponentActivity() {
         recButton = Button(this).apply {
             text = "REC"
             isEnabled = false // until the camera is bound
-            setOnClickListener { toggleRecording() }
+            setOnClickListener { if (shot == Shot.VIDEO) toggleRecording() else shootHdr() }
         }
         stabButton = Button(this).apply {
             text = "STAB ON"
@@ -319,6 +334,15 @@ class MainActivity : ComponentActivity() {
                 text = "LOOK " + look.label
             }
         }
+        modeButton = Button(this).apply {
+            text = "MODE " + shot.label
+            setOnClickListener {
+                if (recording != null || busy) return@setOnClickListener
+                shot = shot.next()
+                text = "MODE " + shot.label
+                rebind()
+            }
+        }
         importBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
@@ -343,6 +367,10 @@ class MainActivity : ComponentActivity() {
             lookLp.marginEnd = 24
             lookLp.topMargin = (88 * resources.displayMetrics.density).toInt() // under ENH
             addView(lookButton, lookLp)
+            val modeLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END)
+            modeLp.marginEnd = 24
+            modeLp.topMargin = (132 * resources.displayMetrics.density).toInt() // under LOOK
+            addView(modeButton, modeLp)
             val recLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             recLp.bottomMargin = 48
             addView(recButton, recLp)
@@ -482,7 +510,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showStabButton() {
-        stabButton.text = if (processor?.enabled == false) "STAB OFF" else "STAB ON"
+        stabButton.text = if (shot != Shot.VIDEO) "STAB -" else if (processor?.enabled == false) "STAB OFF" else "STAB ON"
     }
 
     private fun startCamera() {
@@ -501,6 +529,10 @@ class MainActivity : ComponentActivity() {
         cameraProvider = provider
         boundRotation = screenRotation()
         val selector = CameraSelector.DEFAULT_BACK_CAMERA
+        if (shot != Shot.VIDEO) {
+            bindPhoto(provider, selector)
+            return
+        }
         val info = provider.getCameraInfo(selector)
         val previewStab = Preview.getPreviewCapabilities(info).isStabilizationSupported
         val videoStab = Recorder.getVideoCapabilities(info).isStabilizationSupported
@@ -545,13 +577,8 @@ class MainActivity : ComponentActivity() {
             }
             processor = own
             video = capture
-            camera?.cameraInfo?.exposureState?.let {
-                lightBar.min = it.exposureCompensationRange.lower
-                lightBar.max = it.exposureCompensationRange.upper
-                lightBar.progress = it.exposureCompensationIndex
-                lightBar.isEnabled = it.isExposureCompensationSupported
-                showLight(it.exposureCompensationIndex)
-            }
+            photo = null
+            syncLight()
             stabLine = "Stabilization: ${mode.label}\n" +
                 "CameraX says: preview=$previewStab, video=$videoStab\n" +
                 hardwareReport() + "\n" + capabilityReport() +
@@ -560,6 +587,7 @@ class MainActivity : ComponentActivity() {
             cropBar.isEnabled = own != null
             showStabButton()
             showStatus("")
+            recButton.text = "REC"
             recButton.isEnabled = true
             // The stabilizer has never been proven on every phone: if it draws nothing, carry on without it.
             val guarded = own
@@ -580,6 +608,68 @@ class MainActivity : ComponentActivity() {
             return
         }
         showStatus("Camera error: ${lastError?.message}")
+    }
+
+    // The Light slider follows what the camera says it can do.
+    private fun syncLight() {
+        camera?.cameraInfo?.exposureState?.let {
+            lightBar.min = it.exposureCompensationRange.lower
+            lightBar.max = it.exposureCompensationRange.upper
+            lightBar.progress = it.exposureCompensationIndex
+            lightBar.isEnabled = it.isExposureCompensationSupported
+            showLight(it.exposureCompensationIndex)
+        }
+    }
+
+    // Photo modes: just the preview and a photo stream (no video, no stabilizer), at about 12 megapixels.
+    private fun bindPhoto(provider: ProcessCameraProvider, selector: CameraSelector) {
+        val preview = Preview.Builder().build()
+        val capture = ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setJpegQuality(97)
+            .setResolutionSelector(
+                ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .setResolutionStrategy(
+                        ResolutionStrategy(Size(4096, 3072), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+                    )
+                    .build()
+            )
+            .build()
+        preview.setSurfaceProvider(previewView.surfaceProvider)
+        try {
+            provider.unbindAll()
+            camera = provider.bindToLifecycle(this, selector, preview, capture)
+        } catch (e: Exception) {
+            showStatus("Camera error: ${e.message}")
+            return
+        }
+        processor = null
+        photo = capture
+        syncLight()
+        stabLine = "Photo mode: ${shot.label} (normal, then 2 stops darker and brighter)\n" + capabilityReport()
+        stabButton.isEnabled = false
+        cropBar.isEnabled = false
+        stabButton.text = "STAB -"
+        recButton.text = "SHOOT"
+        recButton.isEnabled = true
+        showStatus("")
+    }
+
+    private fun shootHdr() {
+        val cam = camera ?: return
+        val cap = photo ?: return
+        if (busy) return
+        busy = true
+        recButton.isEnabled = false
+        meter.start("HDR")
+        HdrShooter(this, cam, cap, handler, mainExecutor, { showStatus(it) }) { result ->
+            busy = false
+            recButton.isEnabled = true
+            meter.stop()
+            showStatus(result + "\n" + meter.line())
+            followRotation() // turned meanwhile? build the camera for the new orientation now
+        }.start()
     }
 
     private fun backCamera(): CameraCharacteristics {
