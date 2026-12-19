@@ -25,8 +25,8 @@ dependencies {
     implementation("androidx.camera:camera-video:$camerax")
     implementation("androidx.camera:camera-view:$camerax")
     implementation("androidx.activity:activity:1.10.1")
-    implementation("com.google.android.gms:play-services-tasks:18.2.0")
-    implementation("com.google.mlkit:subject-segmentation:16.0.0-beta1")
     // Decodes and re-encodes imported videos (also brings Media3's effects and Guava).
     implementation("androidx.media3:media3-transformer:1.11.1")
+    // On-device subject segmentation (people, pets, objects) for Portrait mode bokeh (~200 KB; model via Play Services).
+    implementation("com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1")
 }
