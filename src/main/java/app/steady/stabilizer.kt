@@ -231,6 +231,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         }
     // Set from the UI thread: how much the picture is enlarged, which is the room shake can be cancelled in (1.1 = 10%).
     @Volatile var zoom = 1.1f
+    @Volatile var look = Look.NONE
     @Volatile var framesDrawn = 0
     @Volatile private var resetPending = true
 
@@ -292,6 +293,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
     private var mainPos = 0
     private var mainTex = 0
     private var mainMat = 0
+    private var mainLook = 0
     private var greyProgram = 0
     private var greyPos = 0
     private var greyTex = 0
@@ -478,6 +480,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
         bindQuad(mainPos, mainTex)
         GLES20.glUniformMatrix4fv(mainMat, 1, false, finalMatrix, 0)
+        GLES20.glUniform1i(mainLook, look.ordinal)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         EGLExt.eglPresentationTimeANDROID(display, o.eglSurface, frameNs)
         EGL14.eglSwapBuffers(display, o.eglSurface)
@@ -573,6 +576,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         mainPos = GLES20.glGetAttribLocation(mainProgram, "aPos")
         mainTex = GLES20.glGetAttribLocation(mainProgram, "aTex")
         mainMat = GLES20.glGetUniformLocation(mainProgram, "uMat")
+        mainLook = GLES20.glGetUniformLocation(mainProgram, "uLook")
         greyProgram = link(GREY_VERTEX, GREY_FRAGMENT)
         greyPos = GLES20.glGetAttribLocation(greyProgram, "aPos")
         greyTex = GLES20.glGetAttribLocation(greyProgram, "aTex")
@@ -643,8 +647,36 @@ precision mediump float;
 #endif
 varying vec2 vTex;
 uniform samplerExternalOES uTexture;
+uniform int uLook;
+vec3 curve3(vec3 x, float k) {
+    vec3 c = clamp(x, 0.0, 1.0);
+    return c + (c * c * (3.0 - 2.0 * c) - c) * k;
+}
+float curve1(float x, float k) {
+    float c = clamp(x, 0.0, 1.0);
+    return c + (c * c * (3.0 - 2.0 * c) - c) * k;
+}
 void main() {
-    gl_FragColor = texture2D(uTexture, vTex);
+    vec4 s = texture2D(uTexture, vTex);
+    vec3 c = s.rgb;
+    if (uLook != 0) {
+        float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        if (uLook == 1) {
+            c = vec3(c.r * 1.06 + 0.01, c.g * 1.01, c.b * 0.91);
+        } else if (uLook == 2) {
+            c = vec3(c.r * 0.93, c.g, c.b * 1.07 + 0.01);
+        } else if (uLook == 3) {
+            float t = (l - 0.5) * 0.06;
+            c = curve3(c, 0.35) * 0.93 + vec3(0.045 + t, 0.045, 0.050 - t);
+        } else if (uLook == 4) {
+            float v = curve1(l, 0.4);
+            c = vec3(v, v, v);
+        } else if (uLook == 5) {
+            c = curve3(vec3(l) + (c - vec3(l)) * 1.3, 0.25);
+        }
+        c = clamp(c, 0.0, 1.0);
+    }
+    gl_FragColor = vec4(c, s.a);
 }
 """
         // The tiny grey copy: each of its pixels averages a 4 x 4 patch of the camera picture.

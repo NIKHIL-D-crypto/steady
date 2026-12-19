@@ -424,6 +424,7 @@ class MainActivity : ComponentActivity() {
                 look = look.next()
                 prefs.edit().putInt("look", look.ordinal).apply()
                 text = "LOOK " + look.label
+                processor?.look = look
             }
         }
         modeButton = Button(this).apply {
@@ -826,6 +827,7 @@ class MainActivity : ComponentActivity() {
                 camera = if (mode == Stab.OWN) {
                     val p = StabilizerProcessor(this) { line -> runOnUiThread { metrics = line; render() } }
                     p.zoom = 1f + cropPct / 100f
+                    p.look = look
                     own = p
                     val effect = object : CameraEffect(
                         CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
