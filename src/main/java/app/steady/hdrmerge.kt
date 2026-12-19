@@ -1,0 +1,392 @@
+package app.steady
+
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.exp
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+
+// One picture that can be read a few rows at a time, so a 12-megapixel photo never has to sit in memory whole.
+interface PhotoSource {
+    val width: Int
+    val height: Int
+
+    // ARGB pixels of the full-width rows y0 until y1.
+    fun rows(y0: Int, y1: Int): IntArray
+}
+
+// Where the finished picture goes, a few rows at a time. May be called from several threads.
+fun interface PhotoSink {
+    fun put(y0: Int, rows: IntArray)
+}
+
+// Merges shots of one scene taken at different brightness (a bracket) into one natural HDR picture:
+//  - Anchored on shot 0 (0 EV) so midtones, true blacks, crisp whites, and natural colours are preserved.
+//  - Borrows highlight detail from the darker shot (-2 EV) ONLY where shot 0 is near-clipped, lifted smoothly
+//    so bright windows/skies stay bright with detail instead of turning muddy mid-grey.
+//  - Borrows shadow detail from the brighter shot (+2 EV) ONLY where shot 0 is deeply crushed, capped gently
+//    so blacks stay deep and never wash out into grey fog.
+//  - Blend masks are edge-smoothed at 1/8 size guided by shot 0 to prevent dark/bright halos.
+// Shots are first lined up with the "median threshold" method, which does not care how bright each shot is.
+// shortcut: whole-pixel alignment, no rotation.
+class HdrMerge(
+    private val sources: List<PhotoSource>,
+    private val sink: PhotoSink,
+    private val progress: (Int) -> Unit = {},
+) {
+    private val w = sources[0].width
+    private val h = sources[0].height
+    private val n = sources.size
+    private val block = 8
+    private val lw = (w + block - 1) / block
+    private val lh = (h + block - 1) / block
+    private val strip = 128 // a multiple of block
+
+    // Where each shot has to be read so it lines up with shot 0: shot(x + dx, y + dy) matches shot0(x, y).
+    val shifts = Array(n) { IntArray(2) }
+
+    fun run(): String? {
+        if (n < 2) return "Need at least two shots"
+        if (sources.any { it.width != w || it.height != h }) return "The shots have different sizes"
+        val greys = sources.map { grey(it) }
+        progress(15)
+        for (k in 1 until n) {
+            val s = align(greys[0], greys[k], w, h)
+            shifts[k][0] = s[0]
+            shifts[k][1] = s[1]
+        }
+        progress(25)
+        val low = Array(n) { FloatArray(lw * lh * 3) }
+        buildLow(low)
+        progress(40)
+
+        // Identify darker (-EV) and brighter (+EV) shots relative to shot 0 (0 EV) by average luma.
+        val meanL = FloatArray(n) { k ->
+            var sum = 0.0
+            val img = low[k]
+            for (i in 0 until lw * lh) sum += luma(img[i * 3], img[i * 3 + 1], img[i * 3 + 2])
+            (sum / (lw * lh)).toFloat()
+        }
+        var darkIdx = -1
+        var brightIdx = -1
+        for (k in 1 until n) {
+            if (meanL[k] < meanL[0] * 0.85f && (darkIdx < 0 || meanL[k] < meanL[darkIdx])) darkIdx = k
+            if (meanL[k] > meanL[0] * 1.15f && (brightIdx < 0 || meanL[k] > meanL[brightIdx])) brightIdx = k
+        }
+
+        val (wDark, wBright) = buildBlendMasks(low[0], darkIdx >= 0, brightIdx >= 0)
+        progress(50)
+        fuse(darkIdx, brightIdx, wDark, wBright)
+        progress(100)
+        return null
+    }
+
+    private fun grey(src: PhotoSource): ByteArray {
+        val out = ByteArray(w * h)
+        var y = 0
+        while (y < h) {
+            val y1 = min(h, y + strip)
+            val px = src.rows(y, y1)
+            for (i in px.indices) {
+                val c = px[i]
+                out[y * w + i] = ((((c shr 16) and 255) * 54 + ((c shr 8) and 255) * 183 + (c and 255) * 19) shr 8).toByte()
+            }
+            y = y1
+        }
+        return out
+    }
+
+    private class Level(val w: Int, val h: Int, val g: ByteArray)
+
+    private fun halve(l: Level): Level {
+        val nw = l.w / 2
+        val nh = l.h / 2
+        val g = ByteArray(nw * nh)
+        for (y in 0 until nh) for (x in 0 until nw) {
+            val i = (2 * y) * l.w + 2 * x
+            g[y * nw + x] = (((l.g[i].toInt() and 255) + (l.g[i + 1].toInt() and 255) +
+                (l.g[i + l.w].toInt() and 255) + (l.g[i + l.w + 1].toInt() and 255)) shr 2).toByte()
+        }
+        return Level(nw, nh, g)
+    }
+
+    private fun median(g: ByteArray): Int {
+        val hist = IntArray(256)
+        for (b in g) hist[b.toInt() and 255]++
+        var acc = 0
+        for (v in 0..255) {
+            acc += hist[v]
+            if (acc * 2 >= g.size) return v
+        }
+        return 128
+    }
+
+    // Counts the pixels whose side of the median differs, ignoring those too close to the median to be trusted.
+    private fun mismatch(a: Level, am: Int, b: Level, bm: Int, dx: Int, dy: Int): Int {
+        var err = 0
+        for (y in max(0, -dy) until min(a.h, a.h - dy)) {
+            val ra = y * a.w
+            val rb = (y + dy) * b.w + dx
+            for (x in max(0, -dx) until min(a.w, a.w - dx)) {
+                val va = a.g[ra + x].toInt() and 255
+                val vb = b.g[rb + x].toInt() and 255
+                if (abs(va - am) <= 4 || abs(vb - bm) <= 4) continue
+                if ((va > am) != (vb > bm)) err++
+            }
+        }
+        return err
+    }
+
+    // Returns dx, dy such that img(x + dx, y + dy) matches ref(x, y).
+    private fun align(ref: ByteArray, img: ByteArray, w: Int, h: Int): IntArray {
+        val ra = arrayListOf(Level(w, h, ref))
+        val ia = arrayListOf(Level(w, h, img))
+        while (min(ra.last().w, ra.last().h) >= 128 && ra.size < 8) {
+            ra.add(halve(ra.last()))
+            ia.add(halve(ia.last()))
+        }
+        var dx = 0
+        var dy = 0
+        for (lv in ra.indices.reversed()) {
+            if (lv < ra.lastIndex) {
+                dx *= 2
+                dy *= 2
+            }
+            val rm = median(ra[lv].g)
+            val im = median(ia[lv].g)
+            var best = mismatch(ra[lv], rm, ia[lv], im, dx, dy)
+            var bx = dx
+            var by = dy
+            for (oy in -1..1) for (ox in -1..1) {
+                if (ox == 0 && oy == 0) continue
+                val e = mismatch(ra[lv], rm, ia[lv], im, dx + ox, dy + oy)
+                if (e < best) {
+                    best = e
+                    bx = dx + ox
+                    by = dy + oy
+                }
+            }
+            dx = bx
+            dy = by
+        }
+        return intArrayOf(dx, dy)
+    }
+
+    // The rows y0 until y1 of shot k, moved so they line up with shot 0 (edges repeat).
+    private fun aligned(k: Int, y0: Int, y1: Int): IntArray {
+        val dx = shifts[k][0]
+        val dy = shifts[k][1]
+        if (dx == 0 && dy == 0) return sources[k].rows(y0, y1)
+        val s0 = (y0 + dy).coerceIn(0, h - 1)
+        val s1 = (y1 - 1 + dy).coerceIn(0, h - 1) + 1
+        val src = sources[k].rows(s0, s1)
+        val out = IntArray(w * (y1 - y0))
+        for (y in y0 until y1) {
+            val row = ((y + dy).coerceIn(0, h - 1) - s0) * w
+            val o = (y - y0) * w
+            for (x in 0 until w) out[o + x] = src[row + (x + dx).coerceIn(0, w - 1)]
+        }
+        return out
+    }
+
+    // Each shot (lined up) at 1/8 size: the average colour of every 8x8 block.
+    private fun buildLow(low: Array<FloatArray>) {
+        var y = 0
+        while (y < h) {
+            val y1 = min(h, y + strip)
+            for (k in 0 until n) {
+                val px = aligned(k, y, y1)
+                val acc = low[k]
+                for (yy in y until y1) {
+                    val rowBase = (yy / block) * lw
+                    val o = (yy - y) * w
+                    for (x in 0 until w) {
+                        val c = px[o + x]
+                        val i = (rowBase + x / block) * 3
+                        acc[i] += ((c shr 16) and 255) / 255f
+                        acc[i + 1] += ((c shr 8) and 255) / 255f
+                        acc[i + 2] += (c and 255) / 255f
+                    }
+                }
+            }
+            y = y1
+        }
+        for (k in 0 until n) for (by in 0 until lh) for (bx in 0 until lw) {
+            val count = (min(block, w - bx * block) * min(block, h - by * block)).toFloat()
+            val i = (by * lw + bx) * 3
+            low[k][i] /= count
+            low[k][i + 1] /= count
+            low[k][i + 2] /= count
+        }
+    }
+
+    private fun luma(r: Float, g: Float, b: Float) = 0.2126f * r + 0.7152f * g + 0.0722f * b
+
+    private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    // Smooth highlight-recovery and shadow-lift masks derived strictly from shot 0 (0 EV),
+    // edge-blurred along shot 0's brightness so transitions never spill halos onto walls or dark leaves.
+    private fun buildBlendMasks(low0: FloatArray, hasDark: Boolean, hasBright: Boolean): Pair<FloatArray, FloatArray> {
+        val size = lw * lh
+        val guide = FloatArray(size)
+        val wDark = FloatArray(size)
+        val wBright = FloatArray(size)
+        for (i in 0 until size) {
+            val r = low0[i * 3]
+            val g = low0[i * 3 + 1]
+            val b = low0[i * 3 + 2]
+            val l = luma(r, g, b)
+            guide[i] = l
+            val maxC = max(r, max(g, b))
+            // Only pull from -EV where 0 EV is actually near-clipping bright highlights (> 0.80).
+            if (hasDark) wDark[i] = 0.85f * smoothstep(0.80f, 0.97f, maxC)
+            // Only pull from +EV in genuinely dark shadows (< 0.24), capped at 0.40 so blacks stay rich.
+            if (hasBright) wBright[i] = 0.40f * (1f - smoothstep(0.04f, 0.24f, l))
+        }
+        val masks = arrayOf(wDark, wBright)
+        repeat(4) { edgeBlur(masks, guide, lw, lh, 5) }
+        return Pair(wDark, wBright)
+    }
+
+    // Edge-preserving blur for the blend masks guided by shot 0's luma.
+    private fun edgeBlur(a: Array<FloatArray>, guide: FloatArray, bw: Int, bh: Int, r: Int) {
+        val out = Array(a.size) { FloatArray(bw * bh) }
+        val sums = FloatArray(a.size)
+        for (y in 0 until bh) for (x in 0 until bw) {
+            val g0 = guide[y * bw + x]
+            sums.fill(0f)
+            var ws = 0f
+            for (dy in -r..r) for (dx in -r..r) {
+                val i = (y + dy).coerceIn(0, bh - 1) * bw + (x + dx).coerceIn(0, bw - 1)
+                val dg = guide[i] - g0
+                val wgt = exp(-(dx * dx + dy * dy) * 0.08f - dg * dg * 180f)
+                for (k in a.indices) sums[k] += a[k][i] * wgt
+                ws += wgt
+            }
+            for (k in a.indices) out[k][y * bw + x] = sums[k] / ws
+        }
+        for (k in a.indices) System.arraycopy(out[k], 0, a[k], 0, bw * bh)
+    }
+
+    private fun fuse(darkIdx: Int, brightIdx: Int, wDark: FloatArray, wBright: FloatArray) {
+        val xi = IntArray(w)
+        val xi1 = IntArray(w)
+        val xt = FloatArray(w)
+        for (x in 0 until w) {
+            val f = ((x + 0.5f) * lw / w - 0.5f).coerceIn(0f, lw - 1f)
+            xi[x] = floor(f).toInt()
+            xi1[x] = min(xi[x] + 1, lw - 1)
+            xt[x] = f - xi[x]
+        }
+        // Lookup table to lift -EV highlights smoothly so recovered skies/windows stay bright instead of mid-grey.
+        val darkLift = FloatArray(256) { v -> (v / 255f).pow(0.68f) }
+        val pool = Executors.newFixedThreadPool(max(2, min(4, Runtime.getRuntime().availableProcessors())))
+        try {
+            val jobs = ArrayList<Callable<Unit>>()
+            var y = 0
+            var done = 0
+            val total = ceil(h / strip.toDouble()).toInt()
+            while (y < h) {
+                val y0 = y
+                val y1 = min(h, y + strip)
+                jobs.add(Callable {
+                    fuseStrip(y0, y1, darkIdx, brightIdx, wDark, wBright, darkLift, xi, xi1, xt)
+                    synchronized(this) {
+                        done++
+                        progress(50 + 50 * done / total)
+                    }
+                })
+                y = y1
+            }
+            for (f in pool.invokeAll(jobs)) f.get()
+        } finally {
+            pool.shutdown()
+        }
+    }
+
+    private fun fuseStrip(
+        y0: Int, y1: Int, darkIdx: Int, brightIdx: Int,
+        wDark: FloatArray, wBright: FloatArray, darkLift: FloatArray,
+        xi: IntArray, xi1: IntArray, xt: FloatArray,
+    ) {
+        val px0 = aligned(0, y0, y1)
+        val pxDark = if (darkIdx >= 0) aligned(darkIdx, y0, y1) else null
+        val pxBright = if (brightIdx >= 0) aligned(brightIdx, y0, y1) else null
+        val out = IntArray(w * (y1 - y0))
+        for (y in y0 until y1) {
+            val f = ((y + 0.5f) * lh / h - 0.5f).coerceIn(0f, lh - 1f)
+            val iy = floor(f).toInt()
+            val iy1 = min(iy + 1, lh - 1)
+            val ty = f - iy
+            val o = (y - y0) * w
+            for (x in 0 until w) {
+                val a = xi[x]
+                val b = xi1[x]
+                val tx = xt[x]
+                val w00 = (1f - tx) * (1f - ty)
+                val w10 = tx * (1f - ty)
+                val w01 = (1f - tx) * ty
+                val w11 = tx * ty
+                val p00 = iy * lw + a
+                val p10 = iy * lw + b
+                val p01 = iy1 * lw + a
+                val p11 = iy1 * lw + b
+
+                val c0 = px0[o + x]
+                var outR = ((c0 shr 16) and 255) / 255f
+                var outG = ((c0 shr 8) and 255) / 255f
+                var outB = (c0 and 255) / 255f
+                val l0 = luma(outR, outG, outB)
+
+                if (pxDark != null) {
+                    val wd = wDark[p00] * w00 + wDark[p10] * w10 + wDark[p01] * w01 + wDark[p11] * w11
+                    if (wd > 0.002f) {
+                        val cd = pxDark[o + x]
+                        val rd = darkLift[(cd shr 16) and 255]
+                        val gd = darkLift[(cd shr 8) and 255]
+                        val bd = darkLift[cd and 255]
+                        // Pixel-level guard: only darken highlights where shot 0 is actually bright.
+                        val pixGate = smoothstep(0.70f, 0.92f, max(outR, max(outG, outB)))
+                        val wEff = wd * pixGate
+                        if (wEff > 0.002f && luma(rd, gd, bd) <= l0 + 0.05f) {
+                            outR += (rd - outR) * wEff
+                            outG += (gd - outG) * wEff
+                            outB += (bd - outB) * wEff
+                        }
+                    }
+                }
+
+                if (pxBright != null) {
+                    val wb = wBright[p00] * w00 + wBright[p10] * w10 + wBright[p01] * w01 + wBright[p11] * w11
+                    if (wb > 0.002f) {
+                        val cb = pxBright[o + x]
+                        val rb = ((cb shr 16) and 255) / 255f
+                        val gb = ((cb shr 8) and 255) / 255f
+                        val bb = (cb and 255) / 255f
+                        // Pixel-level + ghost guard: only lift genuinely dark pixels that are brighter in +EV.
+                        val pixGate = 1f - smoothstep(0.06f, 0.28f, l0)
+                        val wEff = wb * pixGate
+                        if (wEff > 0.002f && luma(rb, gb, bb) > l0) {
+                            outR += (rb - outR) * wEff
+                            outG += (gb - outG) * wEff
+                            outB += (bb - outB) * wEff
+                        }
+                    }
+                }
+
+                out[o + x] = (255 shl 24) or
+                    ((outR.coerceIn(0f, 1f) * 255f + 0.5f).toInt() shl 16) or
+                    ((outG.coerceIn(0f, 1f) * 255f + 0.5f).toInt() shl 8) or
+                    (outB.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+            }
+        }
+        sink.put(y0, out)
+    }
+}
