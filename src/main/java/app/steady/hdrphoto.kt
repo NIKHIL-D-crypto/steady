@@ -399,8 +399,7 @@ class TeleportShooter(
                     val name = "STEADY_TELEPORT_$stamp.jpg"
                     val ok = saveToPictures(context, result, name)
                     val seconds = (System.currentTimeMillis() - started) / 1000
-                    message = if (ok) "Saved $name to Pictures/Steady
-${outW}x$outH, %.1fx super-res ($count frames) in $seconds s".format(z)
+                    message = if (ok) "Saved $name to Pictures/Steady\n${outW}x$outH, %.1fx super-res ($count frames) in $seconds s".format(z)
                     else "Saving the teleport photo failed"
                 }
             } catch (e: OutOfMemoryError) {
