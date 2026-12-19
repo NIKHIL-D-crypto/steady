@@ -200,8 +200,8 @@ class BurstShooter(
     private val mainExecutor: Executor,
     private val say: (String) -> Unit,
     private val finished: (String) -> Unit,
-    private val count: Int = 4,
 ) {
+    private val count = 4
     private val files = ArrayList<File>()
     private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
