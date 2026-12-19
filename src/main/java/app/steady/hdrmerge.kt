@@ -24,6 +24,112 @@ fun interface PhotoSink {
     fun put(y0: Int, rows: IntArray)
 }
 
+private class AlignLevel(val w: Int, val h: Int, val g: ByteArray)
+
+private fun readGrey(src: PhotoSource, w: Int, h: Int, strip: Int): ByteArray {
+    val out = ByteArray(w * h)
+    var y = 0
+    while (y < h) {
+        val y1 = min(h, y + strip)
+        val px = src.rows(y, y1)
+        for (i in px.indices) {
+            val c = px[i]
+            out[y * w + i] = ((((c shr 16) and 255) * 54 + ((c shr 8) and 255) * 183 + (c and 255) * 19) shr 8).toByte()
+        }
+        y = y1
+    }
+    return out
+}
+
+private fun halveLevel(l: AlignLevel): AlignLevel {
+    val nw = l.w / 2
+    val nh = l.h / 2
+    val g = ByteArray(nw * nh)
+    for (y in 0 until nh) for (x in 0 until nw) {
+        val i = (2 * y) * l.w + 2 * x
+        g[y * nw + x] = (((l.g[i].toInt() and 255) + (l.g[i + 1].toInt() and 255) +
+            (l.g[i + l.w].toInt() and 255) + (l.g[i + l.w + 1].toInt() and 255)) shr 2).toByte()
+    }
+    return AlignLevel(nw, nh, g)
+}
+
+private fun medianByte(g: ByteArray): Int {
+    val hist = IntArray(256)
+    for (b in g) hist[b.toInt() and 255]++
+    var acc = 0
+    for (v in 0..255) {
+        acc += hist[v]
+        if (acc * 2 >= g.size) return v
+    }
+    return 128
+}
+
+// Counts the pixels whose side of the median differs, ignoring those too close to the median to be trusted.
+private fun mtbMismatch(a: AlignLevel, am: Int, b: AlignLevel, bm: Int, dx: Int, dy: Int): Int {
+    var err = 0
+    for (y in max(0, -dy) until min(a.h, a.h - dy)) {
+        val ra = y * a.w
+        val rb = (y + dy) * b.w + dx
+        for (x in max(0, -dx) until min(a.w, a.w - dx)) {
+            val va = a.g[ra + x].toInt() and 255
+            val vb = b.g[rb + x].toInt() and 255
+            if (abs(va - am) <= 4 || abs(vb - bm) <= 4) continue
+            if ((va > am) != (vb > bm)) err++
+        }
+    }
+    return err
+}
+
+// Returns dx, dy such that img(x + dx, y + dy) matches ref(x, y).
+private fun alignGrey(ref: ByteArray, img: ByteArray, w: Int, h: Int): IntArray {
+    val ra = arrayListOf(AlignLevel(w, h, ref))
+    val ia = arrayListOf(AlignLevel(w, h, img))
+    while (min(ra.last().w, ra.last().h) >= 128 && ra.size < 8) {
+        ra.add(halveLevel(ra.last()))
+        ia.add(halveLevel(ia.last()))
+    }
+    var dx = 0
+    var dy = 0
+    for (lv in ra.indices.reversed()) {
+        if (lv < ra.lastIndex) {
+            dx *= 2
+            dy *= 2
+        }
+        val rm = medianByte(ra[lv].g)
+        val im = medianByte(ia[lv].g)
+        var best = mtbMismatch(ra[lv], rm, ia[lv], im, dx, dy)
+        var bx = dx
+        var by = dy
+        for (oy in -1..1) for (ox in -1..1) {
+            if (ox == 0 && oy == 0) continue
+            val e = mtbMismatch(ra[lv], rm, ia[lv], im, dx + ox, dy + oy)
+            if (e < best) {
+                best = e
+                bx = dx + ox
+                by = dy + oy
+            }
+        }
+        dx = bx
+        dy = by
+    }
+    return intArrayOf(dx, dy)
+}
+
+// The rows y0 until y1 of a source, shifted by (dx, dy) so they line up with shot 0 (edges repeat).
+private fun alignedStrip(src: PhotoSource, dx: Int, dy: Int, w: Int, h: Int, y0: Int, y1: Int): IntArray {
+    if (dx == 0 && dy == 0) return src.rows(y0, y1)
+    val s0 = (y0 + dy).coerceIn(0, h - 1)
+    val s1 = (y1 - 1 + dy).coerceIn(0, h - 1) + 1
+    val raw = src.rows(s0, s1)
+    val out = IntArray(w * (y1 - y0))
+    for (y in y0 until y1) {
+        val row = ((y + dy).coerceIn(0, h - 1) - s0) * w
+        val o = (y - y0) * w
+        for (x in 0 until w) out[o + x] = raw[row + (x + dx).coerceIn(0, w - 1)]
+    }
+    return out
+}
+
 // Merges shots of one scene taken at different brightness (a bracket) into one natural HDR picture:
 //  - Anchored on shot 0 (0 EV) so midtones, true blacks, crisp whites, and natural colours are preserved.
 //  - Borrows highlight detail from the darker shot (-2 EV) ONLY where shot 0 is near-clipped, lifted smoothly
@@ -52,10 +158,10 @@ class HdrMerge(
     fun run(): String? {
         if (n < 2) return "Need at least two shots"
         if (sources.any { it.width != w || it.height != h }) return "The shots have different sizes"
-        val greys = sources.map { grey(it) }
+        val greys = sources.map { readGrey(it, w, h, strip) }
         progress(15)
         for (k in 1 until n) {
-            val s = align(greys[0], greys[k], w, h)
+            val s = alignGrey(greys[0], greys[k], w, h)
             shifts[k][0] = s[0]
             shifts[k][1] = s[1]
         }
@@ -85,113 +191,8 @@ class HdrMerge(
         return null
     }
 
-    private fun grey(src: PhotoSource): ByteArray {
-        val out = ByteArray(w * h)
-        var y = 0
-        while (y < h) {
-            val y1 = min(h, y + strip)
-            val px = src.rows(y, y1)
-            for (i in px.indices) {
-                val c = px[i]
-                out[y * w + i] = ((((c shr 16) and 255) * 54 + ((c shr 8) and 255) * 183 + (c and 255) * 19) shr 8).toByte()
-            }
-            y = y1
-        }
-        return out
-    }
-
-    private class Level(val w: Int, val h: Int, val g: ByteArray)
-
-    private fun halve(l: Level): Level {
-        val nw = l.w / 2
-        val nh = l.h / 2
-        val g = ByteArray(nw * nh)
-        for (y in 0 until nh) for (x in 0 until nw) {
-            val i = (2 * y) * l.w + 2 * x
-            g[y * nw + x] = (((l.g[i].toInt() and 255) + (l.g[i + 1].toInt() and 255) +
-                (l.g[i + l.w].toInt() and 255) + (l.g[i + l.w + 1].toInt() and 255)) shr 2).toByte()
-        }
-        return Level(nw, nh, g)
-    }
-
-    private fun median(g: ByteArray): Int {
-        val hist = IntArray(256)
-        for (b in g) hist[b.toInt() and 255]++
-        var acc = 0
-        for (v in 0..255) {
-            acc += hist[v]
-            if (acc * 2 >= g.size) return v
-        }
-        return 128
-    }
-
-    // Counts the pixels whose side of the median differs, ignoring those too close to the median to be trusted.
-    private fun mismatch(a: Level, am: Int, b: Level, bm: Int, dx: Int, dy: Int): Int {
-        var err = 0
-        for (y in max(0, -dy) until min(a.h, a.h - dy)) {
-            val ra = y * a.w
-            val rb = (y + dy) * b.w + dx
-            for (x in max(0, -dx) until min(a.w, a.w - dx)) {
-                val va = a.g[ra + x].toInt() and 255
-                val vb = b.g[rb + x].toInt() and 255
-                if (abs(va - am) <= 4 || abs(vb - bm) <= 4) continue
-                if ((va > am) != (vb > bm)) err++
-            }
-        }
-        return err
-    }
-
-    // Returns dx, dy such that img(x + dx, y + dy) matches ref(x, y).
-    private fun align(ref: ByteArray, img: ByteArray, w: Int, h: Int): IntArray {
-        val ra = arrayListOf(Level(w, h, ref))
-        val ia = arrayListOf(Level(w, h, img))
-        while (min(ra.last().w, ra.last().h) >= 128 && ra.size < 8) {
-            ra.add(halve(ra.last()))
-            ia.add(halve(ia.last()))
-        }
-        var dx = 0
-        var dy = 0
-        for (lv in ra.indices.reversed()) {
-            if (lv < ra.lastIndex) {
-                dx *= 2
-                dy *= 2
-            }
-            val rm = median(ra[lv].g)
-            val im = median(ia[lv].g)
-            var best = mismatch(ra[lv], rm, ia[lv], im, dx, dy)
-            var bx = dx
-            var by = dy
-            for (oy in -1..1) for (ox in -1..1) {
-                if (ox == 0 && oy == 0) continue
-                val e = mismatch(ra[lv], rm, ia[lv], im, dx + ox, dy + oy)
-                if (e < best) {
-                    best = e
-                    bx = dx + ox
-                    by = dy + oy
-                }
-            }
-            dx = bx
-            dy = by
-        }
-        return intArrayOf(dx, dy)
-    }
-
-    // The rows y0 until y1 of shot k, moved so they line up with shot 0 (edges repeat).
-    private fun aligned(k: Int, y0: Int, y1: Int): IntArray {
-        val dx = shifts[k][0]
-        val dy = shifts[k][1]
-        if (dx == 0 && dy == 0) return sources[k].rows(y0, y1)
-        val s0 = (y0 + dy).coerceIn(0, h - 1)
-        val s1 = (y1 - 1 + dy).coerceIn(0, h - 1) + 1
-        val src = sources[k].rows(s0, s1)
-        val out = IntArray(w * (y1 - y0))
-        for (y in y0 until y1) {
-            val row = ((y + dy).coerceIn(0, h - 1) - s0) * w
-            val o = (y - y0) * w
-            for (x in 0 until w) out[o + x] = src[row + (x + dx).coerceIn(0, w - 1)]
-        }
-        return out
-    }
+    private fun aligned(k: Int, y0: Int, y1: Int): IntArray =
+        alignedStrip(sources[k], shifts[k][0], shifts[k][1], w, h, y0, y1)
 
     // Each shot (lined up) at 1/8 size: the average colour of every 8x8 block.
     private fun buildLow(low: Array<FloatArray>) {
@@ -386,6 +387,106 @@ class HdrMerge(
                     ((outG.coerceIn(0f, 1f) * 255f + 0.5f).toInt() shl 8) or
                     (outB.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
             }
+        }
+        sink.put(y0, out)
+    }
+}
+
+// Stacks a burst of equal-exposure shots aligned to shot 0, averaging away random sensor noise
+// while rejecting moving objects via a per-pixel colour-difference gate (zero ghosting).
+class BurstMerge(
+    private val sources: List<PhotoSource>,
+    private val sink: PhotoSink,
+    private val progress: (Int) -> Unit = {},
+) {
+    private val w = sources[0].width
+    private val h = sources[0].height
+    private val n = sources.size
+    private val strip = 128
+
+    val shifts = Array(n) { IntArray(2) }
+
+    fun run(): String? {
+        if (n < 2) return "Need at least two shots"
+        if (sources.any { it.width != w || it.height != h }) return "The shots have different sizes"
+        val greys = sources.map { readGrey(it, w, h, strip) }
+        progress(20)
+        for (k in 1 until n) {
+            val s = alignGrey(greys[0], greys[k], w, h)
+            shifts[k][0] = s[0]
+            shifts[k][1] = s[1]
+        }
+        progress(40)
+
+        // Temporal weight lookup by max RGB channel diff: full weight on sensor noise, smooth drop to 0 on motion.
+        val weights = FloatArray(256) { d ->
+            when {
+                d <= 12 -> 1f
+                d <= 56 -> {
+                    val t = (d - 12f) / 22f
+                    exp(-t * t)
+                }
+                else -> 0f
+            }
+        }
+
+        val pool = Executors.newFixedThreadPool(max(2, min(4, Runtime.getRuntime().availableProcessors())))
+        try {
+            val jobs = ArrayList<Callable<Unit>>()
+            var y = 0
+            var done = 0
+            val total = ceil(h / strip.toDouble()).toInt()
+            while (y < h) {
+                val y0 = y
+                val y1 = min(h, y + strip)
+                jobs.add(Callable {
+                    mergeStrip(y0, y1, weights)
+                    synchronized(this) {
+                        done++
+                        progress(40 + 60 * done / total)
+                    }
+                })
+                y = y1
+            }
+            for (f in pool.invokeAll(jobs)) f.get()
+        } finally {
+            pool.shutdown()
+        }
+        progress(100)
+        return null
+    }
+
+    private fun mergeStrip(y0: Int, y1: Int, weights: FloatArray) {
+        val frames = Array(n) { k -> alignedStrip(sources[k], shifts[k][0], shifts[k][1], w, h, y0, y1) }
+        val ref = frames[0]
+        val out = IntArray(w * (y1 - y0))
+        for (i in out.indices) {
+            val c0 = ref[i]
+            val r0 = (c0 shr 16) and 255
+            val g0 = (c0 shr 8) and 255
+            val b0 = c0 and 255
+            var sr = r0.toFloat()
+            var sg = g0.toFloat()
+            var sb = b0.toFloat()
+            var ws = 1f
+            for (k in 1 until n) {
+                val ck = frames[k][i]
+                val rk = (ck shr 16) and 255
+                val gk = (ck shr 8) and 255
+                val bk = ck and 255
+                val d = max(abs(rk - r0), max(abs(gk - g0), abs(bk - b0)))
+                val wt = weights[d]
+                if (wt > 0f) {
+                    sr += rk * wt
+                    sg += gk * wt
+                    sb += bk * wt
+                    ws += wt
+                }
+            }
+            out[i] = (255 shl 24) or
+                (((sr / ws + 0.5f).toInt().coerceIn(0, 255)) shl 16) or
+                (((sg / ws + 0.5f).toInt().coerceIn(0, 255)) shl 8) or
+                ((sb / ws + 0.5f).toInt().coerceIn(0, 255))
         }
         sink.put(y0, out)
     }

@@ -24,7 +24,7 @@ import kotlin.math.roundToInt
 
 // What the shutter does.
 enum class Shot(val label: String) {
-    VIDEO("VIDEO"), HDR("HDR"), PORTRAIT("PORTRAIT");
+    VIDEO("VIDEO"), DETAIL("DETAIL"), HDR("HDR"), PORTRAIT("PORTRAIT"), RAW("RAW");
 
     fun next() = entries[(ordinal + 1) % entries.size]
 }
@@ -56,10 +56,10 @@ class BitmapSink(private val bitmap: Bitmap) : PhotoSink {
 }
 
 // Copies a finished photo into Pictures/Steady. Blocks while copying: call off the main thread.
-fun saveToPictures(context: Context, file: File, name: String): Boolean {
+fun saveToPictures(context: Context, file: File, name: String, mime: String = "image/jpeg"): Boolean {
     val values = ContentValues().apply {
         put(MediaStore.Images.Media.DISPLAY_NAME, name)
-        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+        put(MediaStore.Images.Media.MIME_TYPE, mime)
         put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Steady")
         put(MediaStore.Images.Media.IS_PENDING, 1)
     }
@@ -190,6 +190,133 @@ class HdrShooter(
         }.start()
     }
 
+}
+
+// Takes a fast equal-exposure burst, aligns it, and stacks it to cut noise while keeping detail sharp.
+class BurstShooter(
+    private val context: Context,
+    private val capture: ImageCapture,
+    private val handler: Handler,
+    private val mainExecutor: Executor,
+    private val say: (String) -> Unit,
+    private val finished: (String) -> Unit,
+    private val count: Int = 4,
+) {
+    private val files = ArrayList<File>()
+    private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+    fun start() = shoot(0)
+
+    private fun shoot(i: Int) {
+        if (i == count) {
+            merge()
+            return
+        }
+        say("Hold still… burst ${i + 1} of $count")
+        val file = File(context.cacheDir, "detail_${stamp}_$i.jpg")
+        files.add(file)
+        val options = ImageCapture.OutputFileOptions.Builder(file).build()
+        capture.takePicture(options, mainExecutor, object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(output: ImageCapture.OutputFileResults) = shoot(i + 1)
+
+            override fun onError(exception: ImageCaptureException) {
+                cleanUp()
+                finished("Burst shot ${i + 1} failed: ${exception.message}")
+            }
+        })
+    }
+
+    private fun cleanUp() {
+        for (f in files) f.delete()
+    }
+
+    private fun merge() {
+        say("Stacking… 0%")
+        val started = System.currentTimeMillis()
+        Thread {
+            var message: String
+            val result = File(context.cacheDir, "detail_${stamp}_merged.jpg")
+            val sources = ArrayList<JpegSource>()
+            try {
+                for (f in files) sources.add(JpegSource(f.absolutePath))
+                val w = sources[0].width
+                val h = sources[0].height
+                val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                var last = -1
+                val error = BurstMerge(sources, BitmapSink(bitmap)) { percent ->
+                    if (percent / 5 != last) {
+                        last = percent / 5
+                        handler.post { say("Stacking… $percent%") }
+                    }
+                }.run()
+                if (error != null) {
+                    bitmap.recycle()
+                    message = "Detail stack failed: $error"
+                } else {
+                    FileOutputStream(result).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 97, it) }
+                    bitmap.recycle()
+                    copyExif(files[0], result)
+                    val name = "STEADY_DETAIL_$stamp.jpg"
+                    val ok = saveToPictures(context, result, name)
+                    val seconds = (System.currentTimeMillis() - started) / 1000
+                    message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, $count-frame stack in $seconds s"
+                    else "Saving the detail photo failed"
+                }
+            } catch (e: OutOfMemoryError) {
+                message = "Detail stack ran out of memory on this phone"
+            } catch (e: Exception) {
+                message = "Detail stack failed: ${e.message}"
+            } finally {
+                sources.forEach { runCatching { it.close() } }
+                cleanUp()
+                result.delete()
+            }
+            handler.post { finished(message) }
+        }.start()
+    }
+}
+
+// Captures an unprocessed RAW (DNG) image directly via CameraX and copies it into Pictures/Steady.
+class RawShooter(
+    private val context: Context,
+    private val capture: ImageCapture,
+    private val handler: Handler,
+    private val mainExecutor: Executor,
+    private val say: (String) -> Unit,
+    private val finished: (String) -> Unit,
+) {
+    private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+    fun start() {
+        say("Capturing RAW…")
+        val file = File(context.cacheDir, "raw_$stamp.dng")
+        val options = ImageCapture.OutputFileOptions.Builder(file).build()
+        capture.takePicture(options, mainExecutor, object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                say("Saving DNG…")
+                Thread {
+                    var message: String
+                    try {
+                        val mb = file.length() / (1024.0 * 1024.0)
+                        val name = "STEADY_RAW_$stamp.dng"
+                        val ok = saveToPictures(context, file, name, "image/x-adobe-dng")
+                        message = if (ok) "Saved $name to Pictures/Steady\n%.1f MB DNG (open in Lightroom/Snapseed)".format(mb)
+                        else "Saving the RAW file failed"
+                    } catch (e: Exception) {
+                        message = "RAW save failed: ${e.message}"
+                    } finally {
+                        file.delete()
+                    }
+                    handler.post { finished(message) }
+                }.start()
+            }
+
+            override fun onError(exception: ImageCaptureException) {
+                file.delete()
+                finished("RAW capture failed: ${exception.message}")
+            }
+        })
+    }
 }
 
 // Keeps the camera's own record of orientation and time, so the gallery shows the photo the right way up.

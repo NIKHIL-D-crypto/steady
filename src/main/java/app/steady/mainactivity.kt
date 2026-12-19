@@ -4,11 +4,14 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.ImageFormat
 import android.hardware.display.DisplayManager
 import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Size
@@ -31,6 +34,10 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraEffect
 import androidx.camera.core.CameraSelector
@@ -49,6 +56,9 @@ import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.core.util.Consumer
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 
 // Best first: the phone's own stabilizer if it has one, else ours (it measures shake in the picture), else none.
 private enum class Stab(val label: String) {
@@ -66,8 +76,26 @@ class MainActivity : ComponentActivity() {
     private lateinit var stabButton: Button
     private lateinit var cropLabel: TextView
     private lateinit var cropBar: SeekBar
+    private lateinit var cropRow: LinearLayout
     private lateinit var lightLabel: TextView
     private lateinit var lightBar: SeekBar
+    private lateinit var lightRow: LinearLayout
+    private lateinit var proButton: Button
+    private lateinit var proPanel: LinearLayout
+    private lateinit var isoLabel: TextView
+    private lateinit var isoBar: SeekBar
+    private lateinit var shutterLabel: TextView
+    private lateinit var shutterBar: SeekBar
+    private lateinit var focusLabel: TextView
+    private lateinit var focusBar: SeekBar
+    private var proOn = false
+    private var proExposureSupported = false
+    private var proFocusSupported = false
+    private var isoMin = 100
+    private var isoMax = 3200
+    private var expMinNs = 100_000L
+    private var expMaxNs = 500_000_000L
+    private var maxFocusDist = 0f
     private var camera: Camera? = null
     private val prefs by lazy { getSharedPreferences("steady", MODE_PRIVATE) }
     private var showInfo = false
@@ -263,8 +291,10 @@ class MainActivity : ComponentActivity() {
             setOnClickListener {
                 when (shot) {
                     Shot.VIDEO -> toggleRecording()
+                    Shot.DETAIL -> shootDetail()
                     Shot.HDR -> shootHdr()
                     Shot.PORTRAIT -> shootPortrait()
+                    Shot.RAW -> shootRaw()
                 }
             }
         }
@@ -319,6 +349,57 @@ class MainActivity : ComponentActivity() {
             })
         }
         showLight(0)
+        isoLabel = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setPadding(24, 0, 8, 0)
+            text = "ISO AUTO"
+        }
+        isoBar = SeekBar(this).apply {
+            min = 0
+            max = 100
+            progress = 0
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                    if (fromUser) applyPro() else updateProLabels()
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) {}
+                override fun onStopTrackingTouch(bar: SeekBar) {}
+            })
+        }
+        shutterLabel = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setPadding(24, 0, 8, 0)
+            text = "Shutter AUTO"
+        }
+        shutterBar = SeekBar(this).apply {
+            min = 0
+            max = 100
+            progress = 0
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                    if (fromUser) applyPro() else updateProLabels()
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) {}
+                override fun onStopTrackingTouch(bar: SeekBar) {}
+            })
+        }
+        focusLabel = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setPadding(24, 0, 8, 0)
+            text = "Focus AF"
+        }
+        focusBar = SeekBar(this).apply {
+            min = 0
+            max = 100
+            progress = 0
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                    if (fromUser) applyPro() else updateProLabels()
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) {}
+                override fun onStopTrackingTouch(bar: SeekBar) {}
+            })
+        }
         watchGestures()
         importButton = Button(this).apply {
             text = "IMPORT"
@@ -354,6 +435,15 @@ class MainActivity : ComponentActivity() {
                 rebind()
             }
         }
+        proButton = Button(this).apply {
+            text = "PRO OFF"
+            isEnabled = false
+            setOnClickListener {
+                proOn = !proOn
+                updateProVisibility()
+                applyPro()
+            }
+        }
         importBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
@@ -382,6 +472,10 @@ class MainActivity : ComponentActivity() {
             modeLp.marginEnd = 24
             modeLp.topMargin = (132 * resources.displayMetrics.density).toInt() // under LOOK
             addView(modeButton, modeLp)
+            val proLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END)
+            proLp.marginEnd = 24
+            proLp.topMargin = (176 * resources.displayMetrics.density).toInt() // under MODE
+            addView(proButton, proLp)
             val recLp = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             recLp.bottomMargin = 48
             addView(recButton, recLp)
@@ -393,7 +487,7 @@ class MainActivity : ComponentActivity() {
             infoLp.bottomMargin = 48
             infoLp.marginStart = 24
             addView(infoButton, infoLp)
-            val cropRow = LinearLayout(context).apply {
+            cropRow = LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(cropLabel)
                 addView(cropBar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -401,7 +495,7 @@ class MainActivity : ComponentActivity() {
             val cropLp = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)
             cropLp.bottomMargin = 48 + (64 * resources.displayMetrics.density).toInt() // just above the buttons
             addView(cropRow, cropLp)
-            val lightRow = LinearLayout(context).apply {
+            lightRow = LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(lightLabel)
                 addView(lightBar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -409,6 +503,30 @@ class MainActivity : ComponentActivity() {
             val lightLp = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)
             lightLp.bottomMargin = 48 + (104 * resources.displayMetrics.density).toInt() // above the crop row
             addView(lightRow, lightLp)
+            proPanel = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(Color.argb(150, 0, 0, 0))
+                setPadding(0, 12, 16, 12)
+                visibility = View.GONE
+                addView(LinearLayout(context).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(isoLabel)
+                    addView(isoBar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                })
+                addView(LinearLayout(context).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(shutterLabel)
+                    addView(shutterBar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                })
+                addView(LinearLayout(context).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(focusLabel)
+                    addView(focusBar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                })
+            }
+            val proPanelLp = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)
+            proPanelLp.bottomMargin = 48 + (64 * resources.displayMetrics.density).toInt()
+            addView(proPanel, proPanelLp)
         })
         // Audio is optional: if it is denied we still record, silently.
         meter.start("launch")
@@ -420,6 +538,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         camera?.cameraControl?.setExposureCompensationIndex(0)
         lightBar.progress = 0
+        clearProCapture()
         super.onPause()
     }
 
@@ -486,6 +605,134 @@ class MainActivity : ComponentActivity() {
         lightLabel.text = "Light %+.1f".format(index * step)
     }
 
+    // Reads the back camera's real ISO, shutter, and focus limits once so Pro sliders never send unsupported values.
+    private fun syncProLimits() {
+        try {
+            val back = backCamera()
+            val caps = back.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList() ?: emptyList()
+            val isoRange = back.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val expRange = back.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            proExposureSupported = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps &&
+                isoRange != null && expRange != null
+            if (isoRange != null) {
+                isoMin = max(1, isoRange.lower)
+                isoMax = max(isoMin, isoRange.upper)
+            }
+            if (expRange != null) {
+                expMinNs = max(10_000L, expRange.lower)
+                expMaxNs = max(expMinNs, min(expRange.upper, 1_000_000_000L))
+            }
+            maxFocusDist = back.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            proFocusSupported = maxFocusDist > 0f
+        } catch (_: Exception) {
+            proExposureSupported = false
+            proFocusSupported = false
+        }
+        proButton.isEnabled = proExposureSupported || proFocusSupported
+        isoBar.isEnabled = proExposureSupported
+        shutterBar.isEnabled = proExposureSupported
+        focusBar.isEnabled = proFocusSupported
+        updateProVisibility()
+        applyPro()
+    }
+
+    private fun updateProVisibility() {
+        proButton.text = if (proOn) "PRO ON" else "PRO OFF"
+        proPanel.visibility = if (proOn) View.VISIBLE else View.GONE
+        cropRow.visibility = if (proOn) View.GONE else View.VISIBLE
+        lightRow.visibility = if (proOn) View.GONE else View.VISIBLE
+    }
+
+    private fun selectedIso(): Int? {
+        val pos = isoBar.progress
+        if (pos <= 0 || !proExposureSupported) return null
+        val t = (pos - 1) / 99.0
+        return (isoMin * (isoMax.toDouble() / isoMin).pow(t)).toInt().coerceIn(isoMin, isoMax)
+    }
+
+    private fun selectedShutterNs(): Long? {
+        val pos = shutterBar.progress
+        if (pos <= 0 || !proExposureSupported) return null
+        val t = (pos - 1) / 99.0
+        return (expMinNs * (expMaxNs.toDouble() / expMinNs).pow(t)).toLong().coerceIn(expMinNs, expMaxNs)
+    }
+
+    private fun selectedFocusDiopters(): Float? {
+        val pos = focusBar.progress
+        if (pos <= 0 || !proFocusSupported) return null
+        return ((pos - 1) / 99f) * maxFocusDist
+    }
+
+    private fun formatShutter(ns: Long): String =
+        if (ns >= 500_000_000L) "%.1fs".format(ns / 1e9)
+        else "1/${max(1L, (1_000_000_000.0 / ns).toLong())}s"
+
+    private fun formatFocus(d: Float): String = when {
+        d < 0.05f -> "∞"
+        1f / d >= 1f -> "%.1fm".format(1f / d)
+        else -> "%.0fcm".format(100f / d)
+    }
+
+    private fun updateProLabels() {
+        val iso = selectedIso()
+        val ns = selectedShutterNs()
+        val focus = selectedFocusDiopters()
+        isoLabel.text = when {
+            iso != null -> "ISO $iso"
+            ns != null -> "ISO ${200.coerceIn(isoMin, isoMax)}*"
+            else -> "ISO AUTO"
+        }
+        shutterLabel.text = when {
+            ns != null -> "Shutter ${formatShutter(ns)}"
+            iso != null -> "Shutter ${formatShutter(16_666_666L.coerceIn(expMinNs, expMaxNs))}*"
+            else -> "Shutter AUTO"
+        }
+        focusLabel.text = if (focus != null) "Focus ${formatFocus(focus)}" else "Focus AF"
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun clearProCapture() {
+        val cam = camera ?: return
+        runCatching { Camera2CameraControl.from(cam.cameraControl).clearCaptureRequestOptions() }
+    }
+
+    // Sends manual ISO/shutter/focus to Camera2 when PRO is on; clears cleanly back to Auto when off.
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun applyPro() {
+        updateProLabels()
+        val cam = camera ?: return
+        if (!proOn) {
+            clearProCapture()
+            return
+        }
+        val iso = selectedIso()
+        val ns = selectedShutterNs()
+        val focus = selectedFocusDiopters()
+        if (iso == null && ns == null && focus == null) {
+            clearProCapture()
+            return
+        }
+        val b = CaptureRequestOptions.Builder()
+        if (iso != null || ns != null) {
+            val useIso = iso ?: 200.coerceIn(isoMin, isoMax)
+            val useNs = ns ?: 16_666_666L.coerceIn(expMinNs, expMaxNs)
+            b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, useIso)
+            b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, useNs)
+        } else {
+            b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+        }
+        if (focus != null) {
+            b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
+        } else {
+            val af = if (shot == Shot.VIDEO) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, af)
+        }
+        runCatching { Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(b.build()) }
+    }
+
     // Pinch to zoom, tap to focus and meter.
     private fun watchGestures() {
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -511,6 +758,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun focusAt(x: Float, y: Float) {
+        if (proOn && focusBar.progress > 0) {
+            Toast.makeText(this, "Manual focus is on", Toast.LENGTH_SHORT).show()
+            return
+        }
         val cam = camera ?: return
         // Our stabilizer enlarges the picture about its centre, so the camera sees the touched spot nearer the centre.
         // shortcut: ignores the small live slide and roll.
@@ -596,6 +847,7 @@ class MainActivity : ComponentActivity() {
             video = capture
             photo = null
             syncLight()
+            syncProLimits()
             stabLine = "Stabilization: ${mode.label}\n" +
                 "CameraX says: preview=$previewStab, video=$videoStab\n" +
                 hardwareReport() + "\n" + capabilityReport() +
@@ -642,25 +894,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // Photo modes: just the preview and a photo stream (no video, no stabilizer), at about 12 megapixels.
+    // Photo modes: preview + photo stream (no video, no stabilizer). RAW uses native sensor DNG; others use 12 MP JPEG.
     private fun bindPhoto(provider: ProcessCameraProvider, selector: CameraSelector) {
         val preview = Preview.Builder().build()
-        val capture = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            .setJpegQuality(97)
-            .setResolutionSelector(
-                ResolutionSelector.Builder()
-                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                    .setResolutionStrategy(
-                        ResolutionStrategy(Size(4096, 3072), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
-                    )
-                    .build()
-            )
-            .build()
+        val info = provider.getCameraInfo(selector)
+        val rawSupported = ImageCapture.OUTPUT_FORMAT_RAW in
+            ImageCapture.getImageCaptureCapabilities(info).supportedOutputFormats
+        val capture = if (shot == Shot.RAW) {
+            if (!rawSupported) null
+            else ImageCapture.Builder()
+                .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW)
+                .build()
+        } else {
+            ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setJpegQuality(97)
+                .setResolutionSelector(
+                    ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                        .setResolutionStrategy(
+                            ResolutionStrategy(Size(4096, 3072), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+                        )
+                        .build()
+                )
+                .build()
+        }
         preview.setSurfaceProvider(previewView.surfaceProvider)
         try {
             provider.unbindAll()
-            camera = provider.bindToLifecycle(this, selector, preview, capture)
+            camera = if (capture != null) provider.bindToLifecycle(this, selector, preview, capture)
+            else provider.bindToLifecycle(this, selector, preview)
         } catch (e: Exception) {
             showStatus("Camera error: ${e.message}")
             return
@@ -668,8 +931,13 @@ class MainActivity : ComponentActivity() {
         processor = null
         photo = capture
         syncLight()
-        stabLine = (if (shot == Shot.PORTRAIT) "Photo mode: PORTRAIT (subject bokeh blur)"
-        else "Photo mode: HDR (normal, then 2 stops darker and brighter)") + "\n" + capabilityReport()
+        syncProLimits()
+        stabLine = when (shot) {
+            Shot.PORTRAIT -> "Photo mode: PORTRAIT (subject bokeh blur)"
+            Shot.DETAIL -> "Photo mode: DETAIL (4-frame low-noise burst stack)"
+            Shot.RAW -> "Photo mode: RAW (unprocessed DNG)"
+            else -> "Photo mode: HDR (normal, then 2 stops darker and brighter)"
+        } + "\n" + capabilityReport()
         stabButton.isEnabled = false
         if (shot == Shot.PORTRAIT) {
             cropBar.min = 10
@@ -683,14 +951,48 @@ class MainActivity : ComponentActivity() {
         }
         stabButton.text = "STAB -"
         recButton.text = "SHOOT"
-        recButton.isEnabled = true
-        showStatus("")
+        recButton.isEnabled = capture != null
+        showStatus(if (shot == Shot.RAW && capture == null) "RAW (DNG) is not supported by CameraX on this phone." else "")
+    }
+
+    private fun shootDetail() {
+        val cap = photo ?: return
+        if (busy) return
+        busy = true
+        recButton.isEnabled = false
+        meter.start("DETAIL")
+        BurstShooter(this, cap, handler, mainExecutor, { showStatus(it) }) { result ->
+            busy = false
+            recButton.isEnabled = true
+            meter.stop()
+            showStatus(result + "\n" + meter.line())
+            followRotation()
+        }.start()
+    }
+
+    private fun shootRaw() {
+        val cap = photo ?: return
+        if (busy) return
+        busy = true
+        recButton.isEnabled = false
+        meter.start("RAW")
+        RawShooter(this, cap, handler, mainExecutor, { showStatus(it) }) { result ->
+            busy = false
+            recButton.isEnabled = true
+            meter.stop()
+            showStatus(result + "\n" + meter.line())
+            followRotation()
+        }.start()
     }
 
     private fun shootHdr() {
         val cam = camera ?: return
         val cap = photo ?: return
         if (busy) return
+        if (proOn && (isoBar.progress > 0 || shutterBar.progress > 0)) {
+            showStatus("Set ISO & Shutter to AUTO (or PRO OFF) before shooting HDR.")
+            return
+        }
         busy = true
         recButton.isEnabled = false
         meter.start("HDR")
@@ -748,12 +1050,24 @@ class MainActivity : ComponentActivity() {
         fun has(c: Int) = if (c in caps) "yes" else "no"
         val focus = if ((main.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) > 0f) "yes" else "no"
         val zoom = camera?.cameraInfo?.zoomState?.value
+        val map = main.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val maxJpeg = map?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height }
+        val maxRaw = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
+        val maxHiRes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            main.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+                ?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height }
+        } else null
+        val expRange = main.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val shutter = if (expRange != null && expRange.lower > 0L) {
+            "1/${1_000_000_000L / expRange.lower}s..${expRange.upper / 1_000_000L}ms"
+        } else "unknown"
         "Capabilities: RAW=${has(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)}, " +
             "manual exposure=${has(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)} " +
             "(ISO ${main.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)}), manual focus=$focus, " +
             "burst=${has(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE)}\n" +
             "Back cameras: ${backs.size} listed, ${main.physicalCameraIds.size} lenses behind the main one, " +
-            "zoom ${zoom?.minZoomRatio}-${zoom?.maxZoomRatio}x"
+            "zoom ${zoom?.minZoomRatio}-${zoom?.maxZoomRatio}x\n" +
+            "Max sizes: JPEG=${maxJpeg ?: "-"}, hi-res=${maxHiRes ?: "-"}, RAW=${maxRaw ?: "-"}, shutter=$shutter"
     } catch (e: Exception) {
         "Capabilities: unreadable (${e.message})"
     }
