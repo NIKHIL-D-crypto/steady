@@ -320,11 +320,10 @@ class RawShooter(
 }
 
 
-// Captures 6 full-resolution (1.0x) frames, restores preview zoom, and runs sub-pixel SuperResMerge
-// on the zoomed center region for sharper 1.5x-4.0x telephoto-style photos.
+// Captures 6 full-resolution frames directly at the active zoom (preserving in-sensor 2x crop),
+// then runs SuperResMerge to strip zoomed noise and sharpen real edge detail.
 class TeleportShooter(
     private val context: Context,
-    private val camera: Camera,
     private val capture: ImageCapture,
     private val zoom: Float,
     private val handler: Handler,
@@ -332,21 +331,18 @@ class TeleportShooter(
     private val say: (String) -> Unit,
     private val finished: (String) -> Unit,
 ) {
-    private val count = 6
+    private val count = 8
     private val files = ArrayList<File>()
     private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-    private var restoreZoom = zoom
 
     fun start() {
-        restoreZoom = camera.cameraInfo.zoomState.value?.zoomRatio ?: zoom
-        say("Preparing 1.0x burst…")
-        camera.cameraControl.setZoomRatio(1.0f)
-        handler.postDelayed({ shoot(0) }, 200L)
+        say("Hold still…")
+        // Brief pause so finger-tap vibration settles before frame 1.
+        handler.postDelayed({ shoot(0) }, 120L)
     }
 
     private fun shoot(i: Int) {
         if (i == count) {
-            camera.cameraControl.setZoomRatio(restoreZoom)
             merge()
             return
         }
@@ -358,7 +354,6 @@ class TeleportShooter(
             override fun onImageSaved(output: ImageCapture.OutputFileResults) = shoot(i + 1)
 
             override fun onError(exception: ImageCaptureException) {
-                camera.cameraControl.setZoomRatio(restoreZoom)
                 cleanUp()
                 finished("Teleport shot ${i + 1} failed: ${exception.message}")
             }
@@ -370,7 +365,7 @@ class TeleportShooter(
     }
 
     private fun merge() {
-        say("Super-resolving… 0%")
+        say("Sharpening… 0%")
         val started = System.currentTimeMillis()
         Thread {
             var message: String
@@ -378,15 +373,14 @@ class TeleportShooter(
             val sources = ArrayList<JpegSource>()
             try {
                 for (f in files) sources.add(JpegSource(f.absolutePath))
-                val z = zoom.coerceIn(1.5f, 4.0f)
-                val outW = max(64, (sources[0].width / z).toInt() and -2) * 2
-                val outH = max(64, (sources[0].height / z).toInt() and -2) * 2
-                val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                val w = sources[0].width
+                val h = sources[0].height
+                val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 var last = -1
-                val error = SuperResMerge(sources, z, BitmapSink(bitmap)) { percent ->
+                val error = SuperResMerge(sources, BitmapSink(bitmap)) { percent ->
                     if (percent / 5 != last) {
                         last = percent / 5
-                        handler.post { say("Super-resolving… $percent%") }
+                        handler.post { say("Sharpening… $percent%") }
                     }
                 }.run()
                 if (error != null) {
@@ -399,11 +393,11 @@ class TeleportShooter(
                     val name = "STEADY_TELEPORT_$stamp.jpg"
                     val ok = saveToPictures(context, result, name)
                     val seconds = (System.currentTimeMillis() - started) / 1000
-                    message = if (ok) "Saved $name to Pictures/Steady\n${outW}x$outH, %.1fx super-res ($count frames) in $seconds s".format(z)
+                    message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, %.1fx teleport ($count frames) in $seconds s".format(zoom)
                     else "Saving the teleport photo failed"
                 }
             } catch (e: OutOfMemoryError) {
-                message = "Teleport super-res ran out of memory on this phone"
+                message = "Teleport merge ran out of memory on this phone"
             } catch (e: Exception) {
                 message = "Teleport zoom failed: ${e.message}"
             } finally {

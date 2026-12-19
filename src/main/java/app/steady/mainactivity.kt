@@ -276,7 +276,7 @@ class MainActivity : ComponentActivity() {
         showInfo = prefs.getBoolean("info", false)
         cropPct = prefs.getInt("crop", 10)
         blurPct = prefs.getInt("blur", 65)
-        teleportZoom = prefs.getInt("teleport_zoom", 20).coerceIn(15, 40)
+        teleportZoom = prefs.getInt("teleport_zoom", 20).coerceIn(15, 60)
         enhance = Enhance.entries.getOrElse(prefs.getInt("enhance", 1)) { Enhance.LIGHT }
         look = Look.entries.getOrElse(prefs.getInt("look", 0)) { Look.NONE }
         // FIT_CENTER shows the whole recorded frame, so the crop stabilization costs is visible.
@@ -611,7 +611,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setTeleportZoom(tenths: Int) {
-        teleportZoom = tenths.coerceIn(15, 40)
+        teleportZoom = tenths.coerceIn(15, 60)
         prefs.edit().putInt("teleport_zoom", teleportZoom).apply()
         val z = teleportZoom / 10f
         cropLabel.text = "Zoom %.1fx".format(z)
@@ -760,11 +760,11 @@ class MainActivity : ComponentActivity() {
                 val cam = camera ?: return true
                 val zoom = cam.cameraInfo.zoomState.value ?: return true
                 val ratio = zoom.zoomRatio * detector.scaleFactor
-                val clamped = if (shot == Shot.TELEPORT) ratio.coerceIn(1.5f, min(4.0f, zoom.maxZoomRatio))
+                val clamped = if (shot == Shot.TELEPORT) ratio.coerceIn(1.5f, min(6.0f, zoom.maxZoomRatio))
                 else ratio.coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio)
                 cam.cameraControl.setZoomRatio(clamped)
                 if (shot == Shot.TELEPORT) {
-                    teleportZoom = (clamped * 10f).toInt().coerceIn(15, 40)
+                    teleportZoom = (clamped * 10f).toInt().coerceIn(15, 60)
                     cropBar.progress = teleportZoom
                     cropLabel.text = "Zoom %.1fx".format(teleportZoom / 10f)
                 }
@@ -976,7 +976,7 @@ class MainActivity : ComponentActivity() {
             cropBar.isEnabled = true
         } else if (shot == Shot.TELEPORT) {
             cropBar.min = 15
-            cropBar.max = 40
+            cropBar.max = 60
             cropBar.progress = teleportZoom
             setTeleportZoom(teleportZoom)
             cropBar.isEnabled = true
@@ -1006,13 +1006,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun shootTeleport() {
-        val cam = camera ?: return
         val cap = photo ?: return
         if (busy) return
         busy = true
         recButton.isEnabled = false
         meter.start("TELEPORT")
-        TeleportShooter(this, cam, cap, teleportZoom / 10f, handler, mainExecutor, { showStatus(it) }) { result ->
+        TeleportShooter(this, cap, teleportZoom / 10f, handler, mainExecutor, { showStatus(it) }) { result ->
             busy = false
             recButton.isEnabled = true
             meter.stop()

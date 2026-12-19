@@ -492,89 +492,84 @@ class BurstMerge(
     }
 }
 
-// Sub-pixel Multi-Frame Super-Resolution (MFSR) for TELEPORT zoom mode:
-// Takes a burst of full-res (1.0x) shots, crops the zoomed center ROI, aligns each frame to sub-pixel
-// precision using natural handheld micro-shake, splats all frames onto a 2x finer grid with a
-// per-pixel motion/ghost guard, and finishes with gentle thresholded edge sharpening.
-// Runs in horizontal strips (~16 MB RAM peak) so it never hits OutOfMemoryError on 12 MP frames.
+// Telephoto-grade multi-frame stack for TELEPORT mode:
+//  1. Lucky Imaging: scores center sharpness of every burst frame, picks the sharpest frame as anchor
+//     (eliminating finger-tap blur on shot 1), and drops motion-blurred frames (< 75% of peak sharpness).
+//  2. Aligns surviving sharp frames via MTB pyramid and averages with a tight per-pixel ghost guard.
+//  3. Separates Y/Cb/Cr: denoises chroma in zoomed shadows without touching luma detail.
+//  4. Runs 2-pass halo-clamped luma deconvolution + gentle micro-contrast so text & fine edges pop.
 class SuperResMerge(
     private val sources: List<PhotoSource>,
-    private val zoom: Float,
     private val sink: PhotoSink,
     private val progress: (Int) -> Unit = {},
 ) {
-    private val fullW = sources[0].width
-    private val fullH = sources[0].height
+    private val w = sources[0].width
+    private val h = sources[0].height
     private val n = sources.size
-    private val z = zoom.coerceIn(1.5f, 4.0f)
+    private val strip = 128
 
-    val cropW = max(64, (fullW / z).toInt() and -2)
-    val cropH = max(64, (fullH / z).toInt() and -2)
-    val outW = cropW * 2
-    val outH = cropH * 2
-
-    private val cropX = (fullW - cropW) / 2
-    private val cropY = (fullH - cropH) / 2
-    private val pad = 48
-    private val roiX0 = max(0, cropX - pad)
-    private val roiY0 = max(0, cropY - pad)
-    private val roiX1 = min(fullW, cropX + cropW + pad)
-    private val roiY1 = min(fullH, cropY + cropH + pad)
-    private val roiW = roiX1 - roiX0
-    private val roiH = roiY1 - roiY0
-
-    // Sub-pixel shifts (fx, fy) such that source_k(x + fx, y + fy) matches source_0(x, y).
-    val shiftsX = FloatArray(n)
-    val shiftsY = FloatArray(n)
+    val shifts = Array(n) { IntArray(2) }
 
     fun run(): String? {
         if (n < 2) return "Need at least two shots"
-        if (sources.any { it.width != fullW || it.height != fullH }) return "The shots have different sizes"
+        if (sources.any { it.width != w || it.height != h }) return "The shots have different sizes"
 
-        // 1. Read greyscale of the padded ROI only (4x-10x faster than full frame).
-        val greys = sources.map { readRoiGrey(it) }
-        progress(20)
+        val allGreys = sources.map { readGrey(it, w, h, strip) }
+        progress(15)
 
-        // 2. Coarse MTB alignment + 3x3 SAD parabolic sub-pixel refinement.
-        for (k in 1 until n) {
-            val coarse = alignGrey(greys[0], greys[k], roiW, roiH)
-            val sub = refineSubPixel(greys[0], greys[k], roiW, roiH, coarse[0], coarse[1])
-            shiftsX[k] = sub[0]
-            shiftsY[k] = sub[1]
+        // 1. Lucky Imaging: rank frames by center-region gradient sharpness; anchor on the sharpest frame.
+        val scores = DoubleArray(n) { k -> sharpnessScore(allGreys[k]) }
+        val order = (0 until n).sortedByDescending { scores[it] }
+        val bestScore = scores[order[0]]
+        // Always keep at least the top 2 sharpest frames; drop any extra frame blurred by hand-shake.
+        val kept = order.filterIndexed { rank, idx -> rank < 2 || scores[idx] >= bestScore * 0.75 }
+        val keptSources = kept.map { sources[it] }
+        val keptGreys = kept.map { allGreys[it] }
+        val m = keptSources.size
+        // Weight sharper frames slightly higher than borderline frames.
+        val frameW = FloatArray(m) { k ->
+            if (bestScore > 0.0) (scores[kept[k]] / bestScore).toFloat().coerceIn(0.4f, 1.0f) else 1f
         }
-        progress(40)
 
-        // 3. Temporal weight LUT for ghost rejection on moving subjects.
+        val keptShifts = Array(m) { IntArray(2) }
+        for (k in 1 until m) {
+            val s = alignGrey(keptGreys[0], keptGreys[k], w, h)
+            keptShifts[k][0] = s[0]
+            keptShifts[k][1] = s[1]
+            shifts[kept[k]][0] = s[0]
+            shifts[kept[k]][1] = s[1]
+        }
+        progress(35)
+
+        // Tight motion/ghost guard so zoomed edges stay crisp.
         val weights = FloatArray(256) { d ->
             when {
-                d <= 14 -> 1f
-                d <= 56 -> {
-                    val t = (d - 14f) / 21f
+                d <= 10 -> 1f
+                d <= 40 -> {
+                    val t = (d - 10f) / 15f
                     exp(-t * t)
                 }
                 else -> 0f
             }
         }
 
-        // 4. Process output in horizontal strips (256 output rows = 128 input rows) in parallel.
-        val outStrip = 256
         val pool = Executors.newFixedThreadPool(max(2, min(4, Runtime.getRuntime().availableProcessors())))
         try {
             val jobs = ArrayList<Callable<Unit>>()
-            var oy = 0
+            var y = 0
             var done = 0
-            val total = ceil(outH / outStrip.toDouble()).toInt()
-            while (oy < outH) {
-                val oy0 = oy
-                val oy1 = min(outH, oy + outStrip)
+            val total = ceil(h / strip.toDouble()).toInt()
+            while (y < h) {
+                val y0 = y
+                val y1 = min(h, y + strip)
                 jobs.add(Callable {
-                    mergeOutStrip(oy0, oy1, weights)
+                    mergeAndDeconvolveStrip(keptSources, keptShifts, frameW, y0, y1, weights)
                     synchronized(this) {
                         done++
-                        progress(40 + 60 * done / total)
+                        progress(35 + 65 * done / total)
                     }
                 })
-                oy = oy1
+                y = y1
             }
             for (f in pool.invokeAll(jobs)) f.get()
         } finally {
@@ -584,187 +579,159 @@ class SuperResMerge(
         return null
     }
 
-    private fun readRoiGrey(src: PhotoSource): ByteArray {
-        val out = ByteArray(roiW * roiH)
-        var y = roiY0
-        while (y < roiY1) {
-            val y1 = min(roiY1, y + 128)
-            val px = src.rows(y, y1)
-            for (yy in y until y1) {
-                val srcRow = (yy - y) * fullW + roiX0
-                val dstRow = (yy - roiY0) * roiW
-                for (x in 0 until roiW) {
-                    val c = px[srcRow + x]
-                    out[dstRow + x] = ((((c shr 16) and 255) * 54 + ((c shr 8) and 255) * 183 + (c and 255) * 19) shr 8).toByte()
-                }
-            }
-            y = y1
-        }
-        return out
-    }
-
-    private fun sadAt(ref: ByteArray, img: ByteArray, w: Int, h: Int, dx: Int, dy: Int): Double {
-        val x0 = max(2, -dx + 2)
-        val x1 = min(w - 2, w - dx - 2)
-        val y0 = max(2, -dy + 2)
-        val y1 = min(h - 2, h - dy - 2)
-        var sum = 0L
+    // Fast Tenengrad/Laplacian sharpness score on the center 50% of the frame (sampled every 2 px).
+    private fun sharpnessScore(g: ByteArray): Double {
+        val x0 = max(2, w / 4)
+        val x1 = min(w - 2, (w * 3) / 4)
+        val y0 = max(2, h / 4)
+        val y1 = min(h - 2, (h * 3) / 4)
+        var sum = 0.0
         var cnt = 0L
         var y = y0
         while (y < y1) {
-            val ra = y * w
-            val rb = (y + dy) * w + dx
+            val row = y * w
             var x = x0
             while (x < x1) {
-                sum += abs((ref[ra + x].toInt() and 255) - (img[rb + x].toInt() and 255))
+                val c = g[row + x].toInt() and 255
+                val gx = (g[row + x + 1].toInt() and 255) - (g[row + x - 1].toInt() and 255)
+                val gy = (g[row + w + x].toInt() and 255) - (g[row - w + x].toInt() and 255)
+                val lap = abs(4 * c - (g[row + x - 1].toInt() and 255) - (g[row + x + 1].toInt() and 255) -
+                    (g[row - w + x].toInt() and 255) - (g[row + w + x].toInt() and 255))
+                sum += gx * gx + gy * gy + lap * lap * 0.5
                 cnt++
                 x += 2
             }
             y += 2
         }
-        return if (cnt > 0L) sum.toDouble() / cnt else Double.MAX_VALUE
+        return if (cnt > 0L) sum / cnt else 0.0
     }
 
-    private fun refineSubPixel(ref: ByteArray, img: ByteArray, w: Int, h: Int, ix: Int, iy: Int): FloatArray {
-        val c0 = sadAt(ref, img, w, h, ix, iy)
-        val cxm = sadAt(ref, img, w, h, ix - 1, iy)
-        val cxp = sadAt(ref, img, w, h, ix + 1, iy)
-        val cym = sadAt(ref, img, w, h, ix, iy - 1)
-        val cyp = sadAt(ref, img, w, h, ix, iy + 1)
-        val denomX = cxm - 2.0 * c0 + cxp
-        val denomY = cym - 2.0 * c0 + cyp
-        val subX = if (denomX > 1e-6) (0.5 * (cxm - cxp) / denomX).toFloat().coerceIn(-0.5f, 0.5f) else 0f
-        val subY = if (denomY > 1e-6) (0.5 * (cym - cyp) / denomY).toFloat().coerceIn(-0.5f, 0.5f) else 0f
-        return floatArrayOf(ix + subX, iy + subY)
-    }
+    private fun mergeAndDeconvolveStrip(
+        keptSources: List<PhotoSource>,
+        keptShifts: Array<IntArray>,
+        frameW: FloatArray,
+        y0: Int,
+        y1: Int,
+        weights: FloatArray,
+    ) {
+        // 4-row overlap top & bottom so 2-pass deconvolution + 5x5 chroma denoise have zero strip seams.
+        val py0 = max(0, y0 - 4)
+        val py1 = min(h, y1 + 4)
+        val ph = py1 - py0
+        val m = keptSources.size
 
-    private fun mergeOutStrip(oy0: Int, oy1: Int, weights: FloatArray) {
-        val sh = oy1 - oy0
-        val accR = FloatArray(outW * sh)
-        val accG = FloatArray(outW * sh)
-        val accB = FloatArray(outW * sh)
-        val accW = FloatArray(outW * sh)
+        val frames = Array(m) { k -> alignedStrip(keptSources[k], keptShifts[k][0], keptShifts[k][1], w, h, py0, py1) }
+        val ref = frames[0]
+        val yBuf = FloatArray(w * ph)
+        val cbBuf = FloatArray(w * ph)
+        val crBuf = FloatArray(w * ph)
 
-        // Input rows of frame 0 needed for this output strip (+2 margin for splat kernel).
-        val inY0 = max(0, cropY + oy0 / 2 - 2)
-        val inY1 = min(fullH, cropY + (oy1 + 1) / 2 + 3)
-        val refPx = sources[0].rows(inY0, inY1)
-        val invTwoSigmaSq = 1f / (2f * 0.72f * 0.72f)
-
-        // Bilinearly samples frame 0 at full-frame coordinates (fx, fy), packed as RGB Int (zero allocations).
-        fun refRgb(fx: Float, fy: Float): Int {
-            val x0 = floor(fx).toInt().coerceIn(0, fullW - 1)
-            val y0 = floor(fy).toInt().coerceIn(inY0, inY1 - 1)
-            val x1 = min(x0 + 1, fullW - 1)
-            val y1 = min(y0 + 1, inY1 - 1)
-            val tx = (fx - x0).coerceIn(0f, 1f)
-            val ty = (fy - y0).coerceIn(0f, 1f)
-            val c00 = refPx[(y0 - inY0) * fullW + x0]
-            val c10 = refPx[(y0 - inY0) * fullW + x1]
-            val c01 = refPx[(y1 - inY0) * fullW + x0]
-            val c11 = refPx[(y1 - inY0) * fullW + x1]
-            val w00 = (1f - tx) * (1f - ty)
-            val w10 = tx * (1f - ty)
-            val w01 = (1f - tx) * ty
-            val w11 = tx * ty
-            val r = (((c00 shr 16) and 255) * w00 + ((c10 shr 16) and 255) * w10 + ((c01 shr 16) and 255) * w01 + ((c11 shr 16) and 255) * w11).toInt()
-            val g = (((c00 shr 8) and 255) * w00 + ((c10 shr 8) and 255) * w10 + ((c01 shr 8) and 255) * w01 + ((c11 shr 8) and 255) * w11).toInt()
-            val b = ((c00 and 255) * w00 + (c10 and 255) * w10 + (c01 and 255) * w01 + (c11 and 255) * w11).toInt()
-            return (r shl 16) or (g shl 8) or b
-        }
-
-        val inX0 = max(0, cropX - 2)
-        val inX1 = min(fullW, cropX + cropW + 2)
-
-        for (k in 0 until n) {
-            val sx = shiftsX[k]
-            val sy = shiftsY[k]
-            val fy0 = if (k == 0) inY0 else max(0, floor(inY0 + sy).toInt() - 1)
-            val fy1 = if (k == 0) inY1 else min(fullH, ceil(inY1 + sy).toInt() + 1)
-            if (fy1 <= fy0) continue
-            val px = if (k == 0) refPx else sources[k].rows(fy0, fy1)
-            val pxYBase = fy0
-            val fx0 = max(0, floor(inX0 + sx).toInt())
-            val fx1 = min(fullW, ceil(inX1 + sx).toInt())
-
-            for (y in fy0 until fy1) {
-                val refY = y - sy
-                val oyF = (refY - cropY) * 2f
-                val ty0 = max(oy0, ceil(oyF - 1.5f).toInt())
-                val ty1 = min(oy1 - 1, floor(oyF + 1.5f).toInt())
-                if (ty0 > ty1) continue
-                val rowOff = (y - pxYBase) * fullW
-                for (x in fx0 until fx1) {
-                    val refX = x - sx
-                    val oxF = (refX - cropX) * 2f
-                    val tx0 = max(0, ceil(oxF - 1.5f).toInt())
-                    val tx1 = min(outW - 1, floor(oxF + 1.5f).toInt())
-                    if (tx0 > tx1) continue
-
-                    val c = px[rowOff + x]
-                    val r = (c shr 16) and 255
-                    val g = (c shr 8) and 255
-                    val b = c and 255
-                    val gw = if (k == 0) 1f else {
-                        val ref = refRgb(refX, refY)
-                        val d = max(abs(r - ((ref shr 16) and 255)), max(abs(g - ((ref shr 8) and 255)), abs(b - (ref and 255))))
-                        weights[d]
-                    }
-                    if (gw <= 0f) continue
-
-                    for (ty in ty0..ty1) {
-                        val dy = ty - oyF
-                        val dy2 = dy * dy
-                        val oRow = (ty - oy0) * outW
-                        for (tx in tx0..tx1) {
-                            val dx = tx - oxF
-                            val wgt = gw * exp(-(dx * dx + dy2) * invTwoSigmaSq)
-                            val idx = oRow + tx
-                            accR[idx] += r * wgt
-                            accG[idx] += g * wgt
-                            accB[idx] += b * wgt
-                            accW[idx] += wgt
-                        }
-                    }
+        // 1. Sharpness-weighted, ghost-guarded stack -> YCbCr.
+        for (i in yBuf.indices) {
+            val c0 = ref[i]
+            val r0 = (c0 shr 16) and 255
+            val g0 = (c0 shr 8) and 255
+            val b0 = c0 and 255
+            var sr = r0.toFloat()
+            var sg = g0.toFloat()
+            var sb = b0.toFloat()
+            var ws = 1f
+            for (k in 1 until m) {
+                val ck = frames[k][i]
+                val rk = (ck shr 16) and 255
+                val gk = (ck shr 8) and 255
+                val bk = ck and 255
+                val d = max(abs(rk - r0), max(abs(gk - g0), abs(bk - b0)))
+                val wt = weights[d] * frameW[k]
+                if (wt > 0f) {
+                    sr += rk * wt
+                    sg += gk * wt
+                    sb += bk * wt
+                    ws += wt
                 }
             }
+            val r = sr / ws
+            val g = sg / ws
+            val b = sb / ws
+            val yv = 0.299f * r + 0.587f * g + 0.114f * b
+            yBuf[i] = yv
+            cbBuf[i] = (b - yv) * 0.564f
+            crBuf[i] = (r - yv) * 0.713f
         }
 
-        // Normalize into floating RGB, then apply gentle thresholded 3x3 unsharp mask to crisp up real edges.
-        val nr = FloatArray(outW * sh)
-        val ng = FloatArray(outW * sh)
-        val nb = FloatArray(outW * sh)
-        for (i in nr.indices) {
-            val w = accW[i]
-            if (w > 1e-6f) {
-                nr[i] = accR[i] / w
-                ng[i] = accG[i] / w
-                nb[i] = accB[i] / w
+        // 2. Two-pass halo-clamped luma deconvolution (undoes mild f/1.8 lens PSF blur without ringing).
+        var curY = yBuf
+        var nextY = FloatArray(w * ph)
+        val passGain = floatArrayOf(0.65f, 0.50f)
+        val passClamp = floatArrayOf(22f, 16f)
+        for (pass in 0..1) {
+            val gain = passGain[pass]
+            val lim = passClamp[pass]
+            for (y in 0 until ph) {
+                val ym = max(0, y - 1) * w
+                val yc = y * w
+                val yp = min(ph - 1, y + 1) * w
+                for (x in 0 until w) {
+                    val xm = max(0, x - 1)
+                    val xp = min(w - 1, x + 1)
+                    val idx = yc + x
+                    val c = curY[idx]
+                    val blur = (4f * c + curY[yc + xm] + curY[yc + xp] + curY[ym + x] + curY[yp + x]) * 0.125f
+                    val diff = c - blur
+                    val boost = if (abs(diff) > 2.0f) (diff * gain).coerceIn(-lim, lim) else 0f
+                    nextY[idx] = (c + boost).coerceIn(0f, 255f)
+                }
+            }
+            val tmp = curY
+            curY = nextY
+            nextY = tmp
+        }
+
+        // 3. Local micro-contrast + edge-aware chroma denoise -> RGB output strip.
+        val out = IntArray(w * (y1 - y0))
+        for (y in y0 until y1) {
+            val ly = y - py0
+            val ym3 = max(0, ly - 3) * w
+            val yc = ly * w
+            val yp3 = min(ph - 1, ly + 3) * w
+            val ym2 = max(0, ly - 2) * w
+            val yp2 = min(ph - 1, ly + 2) * w
+            val oRow = (y - y0) * w
+            for (x in 0 until w) {
+                val i = yc + x
+                val xm3 = max(0, x - 3)
+                val xp3 = min(w - 1, x + 3)
+                val xm2 = max(0, x - 2)
+                val xp2 = min(w - 1, x + 2)
+
+                // Micro-contrast on luma (gives crisp telephoto separation on text/cables/bezels).
+                val yNow = curY[i]
+                val yWide = (2f * yNow + curY[yc + xm3] + curY[yc + xp3] + curY[ym3 + x] + curY[yp3 + x]) / 6f
+                val dWide = yNow - yWide
+                val yFinal = (yNow + if (abs(dWide) > 3.5f) (dWide * 0.30f).coerceIn(-16f, 16f) else 0f).coerceIn(0f, 255f)
+
+                // Edge-aware chroma denoise (smooths color speckle in zoomed shadows without bleeding across edges).
+                val yRef = yBuf[i]
+                var sCb = cbBuf[i] * 2f
+                var sCr = crBuf[i] * 2f
+                var cw = 2f
+                val n1 = yc + xm2
+                if (abs(yBuf[n1] - yRef) < 18f) { sCb += cbBuf[n1]; sCr += crBuf[n1]; cw += 1f }
+                val n2 = yc + xp2
+                if (abs(yBuf[n2] - yRef) < 18f) { sCb += cbBuf[n2]; sCr += crBuf[n2]; cw += 1f }
+                val n3 = ym2 + x
+                if (abs(yBuf[n3] - yRef) < 18f) { sCb += cbBuf[n3]; sCr += crBuf[n3]; cw += 1f }
+                val n4 = yp2 + x
+                if (abs(yBuf[n4] - yRef) < 18f) { sCb += cbBuf[n4]; sCr += crBuf[n4]; cw += 1f }
+                val cb = sCb / cw
+                val cr = sCr / cw
+
+                val r = (yFinal + cr * 1.403f + 0.5f).toInt().coerceIn(0, 255)
+                val g = (yFinal - cb * 0.344f - cr * 0.714f + 0.5f).toInt().coerceIn(0, 255)
+                val b = (yFinal + cb * 1.773f + 0.5f).toInt().coerceIn(0, 255)
+                out[oRow + x] = (255 shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
-        val out = IntArray(outW * sh)
-        val sharp = 0.35f
-        for (y in 0 until sh) {
-            val ym = max(0, y - 1)
-            val yp = min(sh - 1, y + 1)
-            val row = y * outW
-            for (x in 0 until outW) {
-                val xm = max(0, x - 1)
-                val xp = min(outW - 1, x + 1)
-                val i = row + x
-                val br = (nr[ym * outW + x] + nr[yp * outW + x] + nr[row + xm] + nr[row + xp]) * 0.25f
-                val bg = (ng[ym * outW + x] + ng[yp * outW + x] + ng[row + xm] + ng[row + xp]) * 0.25f
-                val bb = (nb[ym * outW + x] + nb[yp * outW + x] + nb[row + xm] + nb[row + xp]) * 0.25f
-                val dr = nr[i] - br
-                val dg = ng[i] - bg
-                val db = nb[i] - bb
-                val gain = if (max(abs(dr), max(abs(dg), abs(db))) > 4f) sharp else 0f
-                val fr = (nr[i] + dr * gain + 0.5f).toInt().coerceIn(0, 255)
-                val fg = (ng[i] + dg * gain + 0.5f).toInt().coerceIn(0, 255)
-                val fb = (nb[i] + db * gain + 0.5f).toInt().coerceIn(0, 255)
-                out[i] = (255 shl 24) or (fr shl 16) or (fg shl 8) or fb
-            }
-        }
-        sink.put(oy0, out)
+        sink.put(y0, out)
     }
 }
