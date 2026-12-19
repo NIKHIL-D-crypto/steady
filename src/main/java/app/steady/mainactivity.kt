@@ -101,6 +101,7 @@ class MainActivity : ComponentActivity() {
     private var showInfo = false
     private var cropPct = 10
     private var blurPct = 65
+    private var teleportZoom = 20
     private lateinit var video: VideoCapture<Recorder>
     private var cameraProvider: ProcessCameraProvider? = null
     private var recording: Recording? = null
@@ -176,7 +177,7 @@ class MainActivity : ComponentActivity() {
         processor?.enabled = enabled
         showStabButton()
         showStatus(keep)
-        zoom?.let { camera?.cameraControl?.setZoomRatio(it) }
+        if (shot != Shot.TELEPORT) zoom?.let { camera?.cameraControl?.setZoomRatio(it) }
     }
 
     private val pollProgress = object : Runnable {
@@ -275,6 +276,7 @@ class MainActivity : ComponentActivity() {
         showInfo = prefs.getBoolean("info", false)
         cropPct = prefs.getInt("crop", 10)
         blurPct = prefs.getInt("blur", 65)
+        teleportZoom = prefs.getInt("teleport_zoom", 20).coerceIn(15, 40)
         enhance = Enhance.entries.getOrElse(prefs.getInt("enhance", 1)) { Enhance.LIGHT }
         look = Look.entries.getOrElse(prefs.getInt("look", 0)) { Look.NONE }
         // FIT_CENTER shows the whole recorded frame, so the crop stabilization costs is visible.
@@ -292,6 +294,7 @@ class MainActivity : ComponentActivity() {
                 when (shot) {
                     Shot.VIDEO -> toggleRecording()
                     Shot.DETAIL -> shootDetail()
+                    Shot.TELEPORT -> shootTeleport()
                     Shot.HDR -> shootHdr()
                     Shot.PORTRAIT -> shootPortrait()
                     Shot.RAW -> shootRaw()
@@ -326,7 +329,11 @@ class MainActivity : ComponentActivity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
                     if (!fromUser) return
-                    if (shot == Shot.PORTRAIT) setBlur(value) else setCrop(value)
+                    when (shot) {
+                        Shot.PORTRAIT -> setBlur(value)
+                        Shot.TELEPORT -> setTeleportZoom(value)
+                        else -> setCrop(value)
+                    }
                 }
                 override fun onStartTrackingTouch(bar: SeekBar) {}
                 override fun onStopTrackingTouch(bar: SeekBar) {}
@@ -431,9 +438,11 @@ class MainActivity : ComponentActivity() {
             text = "MODE " + shot.label
             setOnClickListener {
                 if (recording != null || busy) return@setOnClickListener
+                val wasTeleport = shot == Shot.TELEPORT
                 shot = shot.next()
                 text = "MODE " + shot.label
                 rebind()
+                if (wasTeleport) camera?.cameraControl?.setZoomRatio(1.0f)
             }
         }
         proButton = Button(this).apply {
@@ -601,6 +610,16 @@ class MainActivity : ComponentActivity() {
         cropLabel.text = "Blur $pct%"
     }
 
+    private fun setTeleportZoom(tenths: Int) {
+        teleportZoom = tenths.coerceIn(15, 40)
+        prefs.edit().putInt("teleport_zoom", teleportZoom).apply()
+        val z = teleportZoom / 10f
+        cropLabel.text = "Zoom %.1fx".format(z)
+        camera?.cameraInfo?.zoomState?.value?.let {
+            camera?.cameraControl?.setZoomRatio(z.coerceIn(it.minZoomRatio, it.maxZoomRatio))
+        }
+    }
+
     private fun showLight(index: Int) {
         val step = camera?.cameraInfo?.exposureState?.exposureCompensationStep?.toFloat() ?: 0f
         lightLabel.text = "Light %+.1f".format(index * step)
@@ -741,7 +760,14 @@ class MainActivity : ComponentActivity() {
                 val cam = camera ?: return true
                 val zoom = cam.cameraInfo.zoomState.value ?: return true
                 val ratio = zoom.zoomRatio * detector.scaleFactor
-                cam.cameraControl.setZoomRatio(ratio.coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio))
+                val clamped = if (shot == Shot.TELEPORT) ratio.coerceIn(1.5f, min(4.0f, zoom.maxZoomRatio))
+                else ratio.coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio)
+                cam.cameraControl.setZoomRatio(clamped)
+                if (shot == Shot.TELEPORT) {
+                    teleportZoom = (clamped * 10f).toInt().coerceIn(15, 40)
+                    cropBar.progress = teleportZoom
+                    cropLabel.text = "Zoom %.1fx".format(teleportZoom / 10f)
+                }
                 return true
             }
         })
@@ -937,6 +963,7 @@ class MainActivity : ComponentActivity() {
         stabLine = when (shot) {
             Shot.PORTRAIT -> "Photo mode: PORTRAIT (subject bokeh blur)"
             Shot.DETAIL -> "Photo mode: DETAIL (4-frame low-noise burst stack)"
+            Shot.TELEPORT -> "Photo mode: TELEPORT (6-frame sub-pixel super-res zoom)"
             Shot.RAW -> "Photo mode: RAW (unprocessed DNG)"
             else -> "Photo mode: HDR (normal, then 2 stops darker and brighter)"
         } + "\n" + capabilityReport()
@@ -946,6 +973,12 @@ class MainActivity : ComponentActivity() {
             cropBar.max = 100
             cropBar.progress = blurPct
             cropLabel.text = "Blur $blurPct%"
+            cropBar.isEnabled = true
+        } else if (shot == Shot.TELEPORT) {
+            cropBar.min = 15
+            cropBar.max = 40
+            cropBar.progress = teleportZoom
+            setTeleportZoom(teleportZoom)
             cropBar.isEnabled = true
         } else {
             cropLabel.text = "Crop $cropPct%"
@@ -964,6 +997,22 @@ class MainActivity : ComponentActivity() {
         recButton.isEnabled = false
         meter.start("DETAIL")
         BurstShooter(this, cap, handler, mainExecutor, { showStatus(it) }) { result ->
+            busy = false
+            recButton.isEnabled = true
+            meter.stop()
+            showStatus(result + "\n" + meter.line())
+            followRotation()
+        }.start()
+    }
+
+    private fun shootTeleport() {
+        val cam = camera ?: return
+        val cap = photo ?: return
+        if (busy) return
+        busy = true
+        recButton.isEnabled = false
+        meter.start("TELEPORT")
+        TeleportShooter(this, cam, cap, teleportZoom / 10f, handler, mainExecutor, { showStatus(it) }) { result ->
             busy = false
             recButton.isEnabled = true
             meter.stop()
