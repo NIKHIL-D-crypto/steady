@@ -6,6 +6,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Rect
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.media.ExifInterface
 import android.os.Handler
 import android.provider.MediaStore
@@ -111,7 +115,8 @@ class HdrShooter(
             finished("This phone's exposure range is too small for HDR")
             return
         }
-        shoot(0)
+        say("Steadying…")
+        waitUntilSteady(context, handler) { shoot(0) }
     }
 
     private fun shoot(i: Int) {
@@ -123,7 +128,7 @@ class HdrShooter(
         say("Hold still… shot ${i + 1} of ${steps.size}")
         camera.cameraControl.setExposureCompensationIndex(steps[i])
         // The camera needs a moment to settle on the new brightness; the first shot changes nothing.
-        handler.postDelayed({ take(i) }, if (i == 0) 150L else 1000L)
+        handler.postDelayed({ take(i) }, if (i == 0) 60L else 380L)
     }
 
     private fun take(i: Int) {
@@ -205,7 +210,10 @@ class BurstShooter(
     private val files = ArrayList<File>()
     private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
-    fun start() = shoot(0)
+    fun start() {
+        say("Steadying…")
+        waitUntilSteady(context, handler) { shoot(0) }
+    }
 
     private fun shoot(i: Int) {
         if (i == count) {
@@ -288,6 +296,11 @@ class RawShooter(
     private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
     fun start() {
+        say("Steadying…")
+        waitUntilSteady(context, handler) { captureNow() }
+    }
+
+    private fun captureNow() {
         say("Capturing RAW…")
         val file = File(context.cacheDir, "raw_$stamp.dng")
         val options = ImageCapture.OutputFileOptions.Builder(file).build()
@@ -336,9 +349,8 @@ class TeleportShooter(
     private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
     fun start() {
-        say("Hold still…")
-        // Brief pause so finger-tap vibration settles before frame 1.
-        handler.postDelayed({ shoot(0) }, 120L)
+        say("Steadying…")
+        waitUntilSteady(context, handler) { shoot(0) }
     }
 
     private fun shoot(i: Int) {
@@ -408,6 +420,58 @@ class TeleportShooter(
             handler.post { finished(message) }
         }.start()
     }
+}
+
+// Waits until finger-tap shake settles on the accelerometer (< 0.28 m/s^2 for 3 samples),
+// or fires after maxWaitMs if the user is moving. Guarantees onReady runs exactly once on handler.
+internal fun waitUntilSteady(context: Context, handler: Handler, maxWaitMs: Long = 450L, onReady: () -> Unit) {
+    val sm = context.applicationContext.getSystemService(SensorManager::class.java)
+    val accel = sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+    if (sm == null || accel == null) {
+        handler.postDelayed(onReady, 120L)
+        return
+    }
+    var fired = false
+    var hasPrev = false
+    var px = 0f
+    var py = 0f
+    var pz = 0f
+    var calm = 0
+    lateinit var listener: SensorEventListener
+    val finish = Runnable {
+        if (fired) return@Runnable
+        fired = true
+        sm.unregisterListener(listener)
+        onReady()
+    }
+    listener = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            if (fired) return
+            val x = e.values[0]
+            val y = e.values[1]
+            val z = e.values[2]
+            if (!hasPrev) {
+                px = x; py = y; pz = z; hasPrev = true
+                return
+            }
+            val dx = x - px
+            val dy = y - py
+            val dz = z - pz
+            px = x; py = y; pz = z
+            if (dx * dx + dy * dy + dz * dz < 0.28f * 0.28f) {
+                calm++
+                if (calm >= 3) {
+                    handler.removeCallbacks(finish)
+                    finish.run()
+                }
+            } else {
+                calm = 0
+            }
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+    sm.registerListener(listener, accel, SensorManager.SENSOR_DELAY_GAME, handler)
+    handler.postDelayed(finish, maxWaitMs)
 }
 
 // Keeps the camera's own record of orientation and time, so the gallery shows the photo the right way up.
