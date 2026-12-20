@@ -561,11 +561,14 @@ class MainActivity : ComponentActivity() {
             visibility = View.GONE
         }
 
-        // Top bar pills: INFO | LOOK | ENH | IMPORT
+        // Top bar pills: INFO | GRID | LOOK | ENH | IMPORT
         infoButton = makePill("INFO") {
             showInfo = !showInfo
             prefs.edit().putBoolean("info", showInfo).apply()
             stylePill(infoButton, showInfo)
+            render()
+        }
+        stylePill(infoButton, showInfo)
 
         gridButton = makePill("GRID") {
             showGrid = !showGrid
@@ -575,9 +578,6 @@ class MainActivity : ComponentActivity() {
             syncLevelSensor(showGrid)
         }
         stylePill(gridButton, showGrid)
-            render()
-        }
-        stylePill(infoButton, showInfo)
 
         lookButton = makePill(if (look == Look.NONE) "LOOK" else look.label) {
             look = look.next()
