@@ -1,14 +1,23 @@
 package app.steady
 
 import android.Manifest
+import android.content.ContentUris
 import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Outline
 import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -17,6 +26,7 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.net.Uri
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Size
@@ -25,10 +35,12 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.SeekBar
@@ -59,6 +71,9 @@ import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.core.util.Consumer
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -69,6 +84,70 @@ private enum class Stab(val label: String) {
     OS_VIDEO("phone's own, on for video only (preview may not be stabilized)"),
     OWN("Steady's own, measured from the picture"),
     OFF("off (not supported, or refused, by this phone)")
+}
+
+// Lightweight viewfinder overlay: rule-of-thirds 3x3 grid + accelerometer horizon level bar.
+private class GridLevelView(context: Context) : View(context) {
+    private val d = resources.displayMetrics.density
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#40FFFFFF")
+        strokeWidth = d
+    }
+    private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#66FFFFFF")
+        strokeWidth = 1.5f * d
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val levelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeCap = Paint.Cap.ROUND
+    }
+    private var smoothTilt = 0f
+    private var hasLevel = false
+
+    fun updateAccel(ax: Float, ay: Float) {
+        val planar = hypot(ax.toDouble(), ay.toDouble()).toFloat()
+        if (planar < 3.0f) {
+            if (hasLevel) {
+                hasLevel = false
+                invalidate()
+            }
+            return
+        }
+        val raw = Math.toDegrees(atan2(ax.toDouble(), ay.toDouble()))
+        val tilt = (((raw + 45.0) % 90.0 + 90.0) % 90.0 - 45.0).toFloat()
+        smoothTilt = if (!hasLevel) tilt else smoothTilt + 0.18f * (tilt - smoothTilt)
+        hasLevel = true
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        // Rule-of-thirds lines
+        canvas.drawLine(w / 3f, 0f, w / 3f, h, gridPaint)
+        canvas.drawLine(w * 2f / 3f, 0f, w * 2f / 3f, h, gridPaint)
+        canvas.drawLine(0f, h / 3f, w, h / 3f, gridPaint)
+        canvas.drawLine(0f, h * 2f / 3f, w, h * 2f / 3f, gridPaint)
+
+        // Center horizon level
+        if (!hasLevel) return
+        val cx = w / 2f
+        val cy = h / 2f
+        val barHalf = 34f * d
+        val tickGap = 42f * d
+        val tickLen = 10f * d
+        canvas.drawLine(cx - tickGap - tickLen, cy, cx - tickGap, cy, tickPaint)
+        canvas.drawLine(cx + tickGap, cy, cx + tickGap + tickLen, cy, tickPaint)
+
+        val level = abs(smoothTilt) <= 1.2f
+        levelPaint.color = if (level) Color.parseColor("#34D399") else Color.parseColor("#CCFFFFFF")
+        levelPaint.strokeWidth = if (level) 2.5f * d else 1.5f * d
+        canvas.save()
+        canvas.rotate(if (level) 0f else smoothTilt, cx, cy)
+        canvas.drawLine(cx - barHalf, cy, cx + barHalf, cy, levelPaint)
+        canvas.restore()
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -83,15 +162,41 @@ class MainActivity : ComponentActivity() {
     private val colMuted = Color.parseColor("#99FFFFFF")
 
     private lateinit var previewView: PreviewView
+    private lateinit var focusRing: View
+    private lateinit var focusEvLabel: TextView
+    private lateinit var aeAfLockBadge: TextView
+    private var focusLocked = false
+    private var evDragStartY = 0f
+    private var evDragStartIdx = 0
+    private var evDragging = false
+    private val focusHideTask = Runnable {
+        if (!focusLocked) {
+            focusRing.animate().alpha(0f).setDuration(250).withEndAction {
+                if (!focusLocked) {
+                    focusRing.visibility = View.GONE
+                    focusEvLabel.visibility = View.GONE
+                }
+            }.start()
+            focusEvLabel.animate().alpha(0f).setDuration(250).start()
+        }
+    }
     private lateinit var status: TextView
     private lateinit var shutterRing: FrameLayout
     private lateinit var shutterInner: View
+    private lateinit var galleryThumb: ImageView
+    private var lastMediaUri: Uri? = null
+    private var lastMediaMime: String = "image/*"
     private lateinit var leftAction: TextView
+    private lateinit var gridOverlay: GridLevelView
     private lateinit var infoButton: TextView
+    private lateinit var gridButton: TextView
     private lateinit var importButton: TextView
     private lateinit var enhButton: TextView
     private lateinit var lookButton: TextView
+    private lateinit var flashButton: TextView
     private lateinit var proButton: TextView
+    private var flashMode = ImageCapture.FLASH_MODE_OFF
+    private var torchOn = false
     private lateinit var modeScroll: HorizontalScrollView
     private val modeTabs = HashMap<Shot, TextView>()
     private lateinit var cropLabel: TextView
@@ -120,6 +225,14 @@ class MainActivity : ComponentActivity() {
     private var camera: Camera? = null
     private val prefs by lazy { getSharedPreferences("steady", MODE_PRIVATE) }
     private var showInfo = false
+    private var showGrid = true
+    private var levelRegistered = false
+    private val levelListener = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            if (showGrid) gridOverlay.updateAccel(e.values[0], e.values[1])
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
     private var cropPct = 10
     private var blurPct = 65
     private var teleportZoom = 20
@@ -391,6 +504,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         showInfo = prefs.getBoolean("info", false)
+        showGrid = prefs.getBoolean("grid", true)
+        flashMode = prefs.getInt("flash", ImageCapture.FLASH_MODE_OFF).let {
+            if (it == ImageCapture.FLASH_MODE_AUTO || it == ImageCapture.FLASH_MODE_ON) it
+            else ImageCapture.FLASH_MODE_OFF
+        }
         cropPct = prefs.getInt("crop", 10)
         blurPct = prefs.getInt("blur", 65)
         teleportZoom = prefs.getInt("teleport_zoom", 20).coerceIn(15, 60)
@@ -398,6 +516,41 @@ class MainActivity : ComponentActivity() {
         look = Look.entries.getOrElse(prefs.getInt("look", 0)) { Look.NONE }
 
         previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
+        gridOverlay = GridLevelView(this).apply {
+            isClickable = false
+            visibility = if (showGrid) View.VISIBLE else View.GONE
+        }
+
+        focusRing = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(2), colAmber)
+            }
+            visibility = View.GONE
+            isClickable = false
+        }
+
+        focusEvLabel = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(colAmber)
+            background = pillBg(colGlass, colBorder, 10)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            visibility = View.GONE
+        }
+
+        aeAfLockBadge = TextView(this).apply {
+            text = "AE/AF LOCK  ✕"
+            textSize = 11f
+            letterSpacing = 0.05f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.BLACK)
+            background = pillBg(colAmber, colAmber, 14)
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            visibility = View.GONE
+            setOnClickListener { clearFocusLock() }
+        }
 
         status = TextView(this).apply {
             textSize = 11.5f
@@ -413,6 +566,15 @@ class MainActivity : ComponentActivity() {
             showInfo = !showInfo
             prefs.edit().putBoolean("info", showInfo).apply()
             stylePill(infoButton, showInfo)
+
+        gridButton = makePill("GRID") {
+            showGrid = !showGrid
+            prefs.edit().putBoolean("grid", showGrid).apply()
+            gridOverlay.visibility = if (showGrid) View.VISIBLE else View.GONE
+            stylePill(gridButton, showGrid)
+            syncLevelSensor(showGrid)
+        }
+        stylePill(gridButton, showGrid)
             render()
         }
         stylePill(infoButton, showInfo)
@@ -439,6 +601,25 @@ class MainActivity : ComponentActivity() {
             else pickVideo.launch(
                 PickVisualMediaRequest.Builder().setMediaType(ActivityResultContracts.PickVisualMedia.VideoOnly).build()
             )
+        }
+
+        // Quick gallery thumbnail (opens last saved Steady photo/video)
+        galleryThumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = pillBg(colGlass, colBorder, 12)
+            foreground = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(1), Color.parseColor("#66FFFFFF"))
+                cornerRadius = dp(12).toFloat()
+            }
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(12).toFloat())
+                }
+            }
+            clipToOutline = true
+            alpha = 0.45f
+            setOnClickListener { openLastMedia() }
         }
 
         // Bottom left action: STAB ON/OFF in VIDEO, quick 2x/3x/4x/6x preset in TELEPORT.
@@ -479,6 +660,8 @@ class MainActivity : ComponentActivity() {
         updateShutterVisual()
 
         // Bottom right action: PRO ON/OFF
+        flashButton = makePill("⚡ OFF") { toggleFlashOrTorch() }
+
         proButton = makePill("PRO") {
             proOn = !proOn
             updateProVisibility()
@@ -560,8 +743,9 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER_VERTICAL
             background = pillBg(colGlass, colBorder, 24)
             setPadding(dp(8), dp(6), dp(8), dp(6))
-            val gap = dp(6)
+            val gap = dp(4)
             addView(infoButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = gap })
+            addView(gridButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = gap })
             addView(lookButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = gap })
             addView(enhButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = gap })
             addView(importButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
@@ -603,11 +787,25 @@ class MainActivity : ComponentActivity() {
             })
         }
 
+        val leftCluster = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(galleryThumb, LinearLayout.LayoutParams(dp(44), dp(44)))
+            addView(leftAction, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
+        }
+
+        val rightCluster = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(flashButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(6) })
+            addView(proButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+
         val shutterRow = FrameLayout(this).apply {
-            setPadding(dp(24), dp(8), dp(24), dp(14))
-            addView(leftAction, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
+            setPadding(dp(16), dp(8), dp(16), dp(14))
+            addView(leftCluster, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
             addView(shutterRing, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER))
-            addView(proButton, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
+            addView(rightCluster, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
         }
 
         val bottomDock = LinearLayout(this).apply {
@@ -629,9 +827,15 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(Color.BLACK)
             fitsSystemWindows = true
             addView(previewView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(gridOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(focusRing, FrameLayout.LayoutParams(dp(68), dp(68), Gravity.TOP or Gravity.START))
+            addView(focusEvLabel, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
             addView(importBar, FrameLayout.LayoutParams(MATCH_PARENT, dp(4), Gravity.TOP))
             addView(topBar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
                 topMargin = dp(12)
+            })
+            addView(aeAfLockBadge, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                topMargin = dp(60)
             })
             addView(status, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP).apply {
                 topMargin = dp(62); marginStart = dp(14); marginEnd = dp(14)
@@ -647,18 +851,39 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         camera?.cameraControl?.setExposureCompensationIndex(0)
         lightBar.progress = 0
+        if (torchOn) {
+            torchOn = false
+            camera?.cameraControl?.enableTorch(false)
+            syncFlashUi()
+        }
         clearProCapture()
         super.onPause()
+    }
+
+    private fun syncLevelSensor(active: Boolean) {
+        val sm = getSystemService(SensorManager::class.java) ?: return
+        if (active && !levelRegistered) {
+            sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+                sm.registerListener(levelListener, it, SensorManager.SENSOR_DELAY_UI)
+                levelRegistered = true
+            }
+        } else if (!active && levelRegistered) {
+            sm.unregisterListener(levelListener)
+            levelRegistered = false
+        }
     }
 
     override fun onStart() {
         super.onStart()
         getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, handler)
+        syncLevelSensor(showGrid)
+        refreshGalleryThumb()
         followRotation()
     }
 
     override fun onStop() {
         recording?.stop()
+        syncLevelSensor(false)
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         super.onStop()
     }
@@ -855,6 +1080,7 @@ class MainActivity : ComponentActivity() {
     private fun watchGestures() {
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
+                evDragging = false
                 val cam = camera ?: return true
                 val zoom = cam.cameraInfo.zoomState.value ?: return true
                 val ratio = zoom.zoomRatio * detector.scaleFactor
@@ -872,31 +1098,119 @@ class MainActivity : ComponentActivity() {
         })
         val tap = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapUp(e: MotionEvent): Boolean {
-                focusAt(e.x, e.y)
+                focusAt(e.x, e.y, lock = false)
                 return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                focusAt(e.x, e.y, lock = true)
             }
         })
         previewView.setOnTouchListener { _, event ->
             pinch.onTouchEvent(event)
             tap.onTouchEvent(event)
+            if (event.pointerCount == 1 && !pinch.isInProgress && focusRing.visibility == View.VISIBLE) {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        evDragStartY = event.y
+                        evDragStartIdx = camera?.cameraInfo?.exposureState?.exposureCompensationIndex ?: 0
+                        evDragging = false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dy = evDragStartY - event.y
+                        if (evDragging || kotlin.math.abs(dy) > dp(14)) {
+                            evDragging = true
+                            val cam = camera
+                            val st = cam?.cameraInfo?.exposureState
+                            if (cam != null && st != null && st.isExposureCompensationSupported) {
+                                val range = st.exposureCompensationRange
+                                val span = max(1, range.upper - range.lower)
+                                val delta = (dy / dp(180).toFloat() * span).toInt()
+                                val target = (evDragStartIdx + delta).coerceIn(range.lower, range.upper)
+                                cam.cameraControl.setExposureCompensationIndex(target)
+                                lightBar.progress = target
+                                showLight(target)
+                                val evVal = target * st.exposureCompensationStep.toFloat()
+                                focusEvLabel.text = "%+.1f EV".format(evVal)
+                                focusEvLabel.alpha = 1f
+                                focusEvLabel.visibility = View.VISIBLE
+                                handler.removeCallbacks(focusHideTask)
+                                if (!focusLocked) handler.postDelayed(focusHideTask, 1800L)
+                            }
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> evDragging = false
+                }
+            }
             true
         }
     }
 
-    private fun focusAt(x: Float, y: Float) {
+    private fun clearFocusLock() {
+        focusLocked = false
+        aeAfLockBadge.visibility = View.GONE
+        handler.removeCallbacks(focusHideTask)
+        focusRing.visibility = View.GONE
+        focusEvLabel.visibility = View.GONE
+        camera?.cameraControl?.cancelFocusAndMetering()
+    }
+
+    private fun styleFocusRing(color: Int) {
+        (focusRing.background as? GradientDrawable)?.setStroke(dp(2), color)
+    }
+
+    private fun focusAt(x: Float, y: Float, lock: Boolean) {
         if (proOn && focusBar.progress > 0) {
             Toast.makeText(this, "Manual focus is on", Toast.LENGTH_SHORT).show()
             return
         }
         val cam = camera ?: return
+        focusLocked = lock
+        aeAfLockBadge.visibility = if (lock) View.VISIBLE else View.GONE
+        handler.removeCallbacks(focusHideTask)
+
+        val ringSize = dp(68)
+        val rx = (x - ringSize / 2f).coerceIn(0f, max(0f, previewView.width - ringSize.toFloat()))
+        val ry = (y - ringSize / 2f).coerceIn(0f, max(0f, previewView.height - ringSize.toFloat()))
+        focusRing.animate().cancel()
+        focusEvLabel.animate().cancel()
+        styleFocusRing(colAmber)
+        focusRing.x = rx
+        focusRing.y = ry
+        focusRing.scaleX = 1.35f
+        focusRing.scaleY = 1.35f
+        focusRing.alpha = 1f
+        focusRing.visibility = View.VISIBLE
+        focusRing.animate().scaleX(1f).scaleY(1f).setDuration(180).start()
+
+        val st = cam.cameraInfo.exposureState
+        if (st.isExposureCompensationSupported) {
+            val evVal = st.exposureCompensationIndex * st.exposureCompensationStep.toFloat()
+            focusEvLabel.text = if (lock) "LOCKED  %+.1f EV".format(evVal) else "%+.1f EV".format(evVal)
+            focusEvLabel.x = rx
+            focusEvLabel.y = (ry + ringSize + dp(6)).coerceAtMost(max(0f, previewView.height - dp(32).toFloat()))
+            focusEvLabel.alpha = 1f
+            focusEvLabel.visibility = View.VISIBLE
+        } else {
+            focusEvLabel.visibility = View.GONE
+        }
+
         val z = if (processor?.enabled == true) 1f + cropPct / 100f else 1f
         val cx = previewView.width / 2f
         val cy = previewView.height / 2f
         val point = previewView.meteringPointFactory.createPoint(cx + (x - cx) / z, cy + (y - cy) / z)
-        val result = cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
+        val builder = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+        if (lock) builder.disableAutoCancel()
+        val result = cam.cameraControl.startFocusAndMetering(builder.build())
         result.addListener({
             val ok = runCatching { result.get().isFocusSuccessful }.getOrNull() ?: return@addListener
-            Toast.makeText(this, if (ok) "Focused" else "Could not focus", Toast.LENGTH_SHORT).show()
+            styleFocusRing(if (lock) colAmber else if (ok) colGreen else colRed)
+            if (lock) {
+                focusRing.animate().alpha(0.75f).setDuration(250).start()
+            } else {
+                handler.removeCallbacks(focusHideTask)
+                handler.postDelayed(focusHideTask, 1600L)
+            }
         }, mainExecutor)
     }
 
@@ -923,6 +1237,42 @@ class MainActivity : ComponentActivity() {
                 leftAction.isEnabled = false
             }
         }
+        syncFlashUi()
+    }
+
+    private fun toggleFlashOrTorch() {
+        val cam = camera ?: return
+        if (!cam.cameraInfo.hasFlashUnit()) return
+        if (shot == Shot.VIDEO) {
+            torchOn = !torchOn
+            cam.cameraControl.enableTorch(torchOn)
+        } else {
+            flashMode = when (flashMode) {
+                ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_AUTO
+                ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
+                else -> ImageCapture.FLASH_MODE_OFF
+            }
+            prefs.edit().putInt("flash", flashMode).apply()
+            photo?.flashMode = flashMode
+        }
+        syncFlashUi()
+    }
+
+    private fun syncFlashUi() {
+        val hasFlash = camera?.cameraInfo?.hasFlashUnit() == true
+        flashButton.isEnabled = hasFlash
+        flashButton.alpha = if (hasFlash) 1f else 0.35f
+        if (shot == Shot.VIDEO) {
+            flashButton.text = if (torchOn && hasFlash) "⚡ ON" else "⚡ OFF"
+            stylePill(flashButton, torchOn && hasFlash, colAmber)
+        } else {
+            flashButton.text = when (flashMode) {
+                ImageCapture.FLASH_MODE_AUTO -> "⚡ AUTO"
+                ImageCapture.FLASH_MODE_ON -> "⚡ ON"
+                else -> "⚡ OFF"
+            }
+            stylePill(flashButton, hasFlash && flashMode != ImageCapture.FLASH_MODE_OFF, colAmber)
+        }
     }
 
     private fun startCamera() {
@@ -939,6 +1289,7 @@ class MainActivity : ComponentActivity() {
     private fun bind(provider: ProcessCameraProvider, allowOwn: Boolean = ownAllowed) {
         cameraProvider = provider
         boundRotation = screenRotation()
+        clearFocusLock()
         val selector = CameraSelector.DEFAULT_BACK_CAMERA
         if (shot != Shot.VIDEO) {
             bindPhoto(provider, selector)
@@ -989,6 +1340,7 @@ class MainActivity : ComponentActivity() {
             processor = own
             video = capture
             photo = null
+            if (torchOn && camera?.cameraInfo?.hasFlashUnit() == true) camera?.cameraControl?.enableTorch(true)
             syncLight()
             syncProLimits()
             stabLine = "Stabilization: ${mode.label}\n" +
@@ -1044,6 +1396,7 @@ class MainActivity : ComponentActivity() {
             if (!rawSupported) null
             else ImageCapture.Builder()
                 .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW)
+                .setFlashMode(flashMode)
                 .build()
         } else {
             val fastBurst = shot == Shot.TELEPORT || shot == Shot.DETAIL
@@ -1053,6 +1406,7 @@ class MainActivity : ComponentActivity() {
                     else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
                 )
                 .setJpegQuality(97)
+                .setFlashMode(flashMode)
                 .setResolutionSelector(
                     ResolutionSelector.Builder()
                         .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
@@ -1074,6 +1428,7 @@ class MainActivity : ComponentActivity() {
         }
         processor = null
         photo = capture
+        torchOn = false
         syncLight()
         syncProLimits()
         stabLine = when (shot) {
@@ -1106,11 +1461,77 @@ class MainActivity : ComponentActivity() {
         showStatus(if (shot == Shot.RAW && capture == null) "RAW (DNG) is not supported by CameraX on this phone." else "")
     }
 
+    private fun openLastMedia() {
+        val uri = lastMediaUri
+        if (uri == null) {
+            Toast.makeText(this, "No Steady photos or videos yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, lastMediaMime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { startActivity(intent) }.onFailure {
+            Toast.makeText(this, "No viewer app found", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun refreshGalleryThumb() {
+        Thread {
+            fun latest(collection: Uri, relPrefix: String, fallbackMime: String): Triple<Uri, String, Long>? {
+                val proj = arrayOf(
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.MIME_TYPE,
+                    MediaStore.MediaColumns.DATE_ADDED,
+                )
+                val sel = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+                val args = arrayOf("$relPrefix%")
+                return runCatching {
+                    contentResolver.query(
+                        collection, proj, sel, args,
+                        "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+                    )?.use { c ->
+                        if (c.moveToFirst()) {
+                            val id = c.getLong(0)
+                            val mime = c.getString(1) ?: fallbackMime
+                            val added = c.getLong(2)
+                            Triple(ContentUris.withAppendedId(collection, id), mime, added)
+                        } else null
+                    }
+                }.getOrNull()
+            }
+
+            val img = latest(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "Pictures/Steady", "image/jpeg")
+            val vid = latest(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "Movies/Steady", "video/mp4")
+            val best = when {
+                img == null -> vid
+                vid == null -> img
+                img.third >= vid.third -> img
+                else -> vid
+            }
+            val bmp: Bitmap? = best?.let {
+                runCatching { contentResolver.loadThumbnail(it.first, Size(128, 128), null) }.getOrNull()
+            }
+            handler.post {
+                lastMediaUri = best?.first
+                lastMediaMime = best?.second ?: "image/*"
+                if (bmp != null) {
+                    galleryThumb.setImageBitmap(bmp)
+                    galleryThumb.alpha = 1f
+                } else {
+                    galleryThumb.setImageDrawable(null)
+                    galleryThumb.alpha = 0.45f
+                }
+            }
+        }.start()
+    }
+
     private fun finishPhoto(result: String) {
         busy = false
         updateShutterVisual()
         meter.stop()
         showStatus(result + "\n" + meter.line())
+        refreshGalleryThumb()
         followRotation()
     }
 
@@ -1242,6 +1663,7 @@ class MainActivity : ComponentActivity() {
                     if (event.hasError()) "Save failed (error ${event.error}): ${event.cause}\n${meter.line()}"
                     else "Saved to Movies/Steady\n${meter.line()}"
                 )
+                if (!event.hasError()) refreshGalleryThumb()
                 followRotation()
             }
         }
