@@ -1046,8 +1046,12 @@ class MainActivity : ComponentActivity() {
                 .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW)
                 .build()
         } else {
+            val fastBurst = shot == Shot.TELEPORT || shot == Shot.DETAIL
             ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setCaptureMode(
+                    if (fastBurst) ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+                    else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+                )
                 .setJpegQuality(97)
                 .setResolutionSelector(
                     ResolutionSelector.Builder()
@@ -1075,7 +1079,7 @@ class MainActivity : ComponentActivity() {
         stabLine = when (shot) {
             Shot.PORTRAIT -> "Photo mode: PORTRAIT (subject bokeh blur)"
             Shot.DETAIL -> "Photo mode: DETAIL (4-frame low-noise burst stack)"
-            Shot.TELEPORT -> "Photo mode: TELEPORT (8-frame lucky-imaged telephoto stack)"
+            Shot.TELEPORT -> "Photo mode: TELEPORT (4-frame fast telephoto stack)"
             Shot.RAW -> "Photo mode: RAW (unprocessed DNG)"
             else -> "Photo mode: HDR (normal, then 2 stops darker and brighter)"
         } + "\n" + capabilityReport()

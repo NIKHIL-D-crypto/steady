@@ -344,13 +344,13 @@ class TeleportShooter(
     private val say: (String) -> Unit,
     private val finished: (String) -> Unit,
 ) {
-    private val count = 8
+    private val count = 4
     private val files = ArrayList<File>()
     private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
     fun start() {
         say("Steadying…")
-        waitUntilSteady(context, handler) { shoot(0) }
+        waitUntilSteady(context, handler, 250L) { shoot(0) }
     }
 
     private fun shoot(i: Int) {

@@ -81,16 +81,23 @@ private fun medianByte(g: ByteArray): Int {
 
 // Counts the pixels whose side of the median differs, ignoring those too close to the median to be trusted.
 private fun mtbMismatch(a: AlignLevel, am: Int, b: AlignLevel, bm: Int, dx: Int, dy: Int): Int {
+    val step = if (a.w > 1200) 2 else 1
     var err = 0
-    for (y in max(0, -dy) until min(a.h, a.h - dy)) {
+    var y = max(0, -dy)
+    val yEnd = min(a.h, a.h - dy)
+    val xStart = max(0, -dx)
+    val xEnd = min(a.w, a.w - dx)
+    while (y < yEnd) {
         val ra = y * a.w
         val rb = (y + dy) * b.w + dx
-        for (x in max(0, -dx) until min(a.w, a.w - dx)) {
+        var x = xStart
+        while (x < xEnd) {
             val va = a.g[ra + x].toInt() and 255
             val vb = b.g[rb + x].toInt() and 255
-            if (abs(va - am) <= 4 || abs(vb - bm) <= 4) continue
-            if ((va > am) != (vb > bm)) err++
+            if (abs(va - am) > 4 && abs(vb - bm) > 4 && (va > am) != (vb > bm)) err++
+            x += step
         }
+        y += step
     }
     return err
 }
@@ -721,42 +728,55 @@ class SuperResMerge(
         if (n < 2) return "Need at least two shots"
         if (sources.any { it.width != w || it.height != h }) return "The shots have different sizes"
 
-        val allGreys = sources.map { readGrey(it, w, h, strip) }
-        progress(15)
-
-        val scores = DoubleArray(n) { k -> centerSharpness(allGreys[k], w, h) }
-        val order = (0 until n).sortedByDescending { scores[it] }
-        val bestScore = scores[order[0]]
-        val kept = order.filterIndexed { rank, idx -> rank < 2 || scores[idx] >= bestScore * 0.75 }
-        val keptSources = kept.map { sources[it] }
-        val keptGreys = kept.map { allGreys[it] }
-        val m = keptSources.size
-        val frameW = FloatArray(m) { k ->
-            if (bestScore > 0.0) (scores[kept[k]] / bestScore).toFloat().coerceIn(0.4f, 1.0f) else 1f
-        }
-
-        val keptFields = Array(m) { zeroField() }
-        for (k in 1 until m) {
-            val s = alignGrey(keptGreys[0], keptGreys[k], w, h)
-            shifts[kept[k]][0] = s[0]
-            shifts[kept[k]][1] = s[1]
-            keptFields[k] = alignTiles(keptGreys[0], keptGreys[k], w, h, s[0], s[1])
-        }
-        progress(35)
-
-        val weights = FloatArray(256) { d ->
-            when {
-                d <= 10 -> 1f
-                d <= 40 -> {
-                    val t = (d - 10f) / 15f
-                    exp(-t * t)
-                }
-                else -> 0f
-            }
-        }
-
         val pool = Executors.newFixedThreadPool(max(2, min(4, Runtime.getRuntime().availableProcessors())))
         try {
+            // Decode greyscale thumbnails in parallel for fast sharpness scoring & alignment.
+            val greyFutures = sources.map { src -> pool.submit(Callable { readGrey(src, w, h, strip) }) }
+            val allGreys = greyFutures.map { it.get() }
+            progress(15)
+
+            val scores = DoubleArray(n) { k -> centerSharpness(allGreys[k], w, h) }
+            val order = (0 until n).sortedByDescending { scores[it] }
+            val bestScore = scores[order[0]]
+            val kept = order.filterIndexed { rank, idx -> rank < 2 || scores[idx] >= bestScore * 0.78 }
+            val keptSources = kept.map { sources[it] }
+            val keptGreys = kept.map { allGreys[it] }
+            val m = keptSources.size
+            val frameW = FloatArray(m) { k ->
+                if (bestScore > 0.0) (scores[kept[k]] / bestScore).toFloat().coerceIn(0.4f, 1.0f) else 1f
+            }
+
+            // Exact 1-pixel global alignment in parallel (avoids quarter-res tile quantization blur).
+            val keptFields = Array(m) { zeroField() }
+            val alignFutures = (1 until m).map { k ->
+                pool.submit(Callable { k to alignGrey(keptGreys[0], keptGreys[k], w, h) })
+            }
+            for (f in alignFutures) {
+                val (k, s) = f.get()
+                shifts[kept[k]][0] = s[0]
+                shifts[kept[k]][1] = s[1]
+                keptFields[k] = TileField(
+                    1, 1,
+                    floatArrayOf(s[0].toFloat()),
+                    floatArrayOf(s[1].toFloat()),
+                    s[1], s[1],
+                    s[0] == 0 && s[1] == 0
+                )
+            }
+            progress(35)
+
+            // Tight detail-preserving weights: denoise flat areas without smearing fine edges/texture.
+            val weights = FloatArray(256) { d ->
+                when {
+                    d <= 6 -> 1f
+                    d <= 22 -> {
+                        val t = (d - 6f) / 8f
+                        exp(-t * t)
+                    }
+                    else -> 0f
+                }
+            }
+
             val jobs = ArrayList<Callable<Unit>>()
             var y = 0
             var done = 0
@@ -789,8 +809,8 @@ class SuperResMerge(
         y1: Int,
         weights: FloatArray,
     ) {
-        val py0 = max(0, y0 - 4)
-        val py1 = min(h, y1 + 4)
+        val py0 = max(0, y0 - 6)
+        val py1 = min(h, y1 + 6)
         val ph = py1 - py0
         val m = keptSources.size
 
@@ -800,15 +820,16 @@ class SuperResMerge(
         val cbBuf = FloatArray(w * ph)
         val crBuf = FloatArray(w * ph)
 
+        // Anchor-first blend (2x weight on sharpest frame) keeps fine edges & plaster/wood grain crisp.
         for (i in yBuf.indices) {
             val c0 = ref[i]
             val r0 = (c0 shr 16) and 255
             val g0 = (c0 shr 8) and 255
             val b0 = c0 and 255
-            var sr = r0.toFloat()
-            var sg = g0.toFloat()
-            var sb = b0.toFloat()
-            var ws = 1f
+            var sr = r0 * 2f
+            var sg = g0 * 2f
+            var sb = b0 * 2f
+            var ws = 2f
             for (k in 1 until m) {
                 val ck = frames[k][i]
                 val rk = (ck shr 16) and 255
@@ -832,25 +853,32 @@ class SuperResMerge(
             crBuf[i] = (r - yv) * 0.713f
         }
 
+        // Two-scale halo-clamped deconvolution:
+        // Pass 0 (radius 1): micro-edge crispness.
+        // Pass 1 (radius 2): directly reverses 2x ISP digital upscale blur.
         var curY = yBuf
         var nextY = FloatArray(w * ph)
-        val passGain = floatArrayOf(0.65f, 0.50f)
-        val passClamp = floatArrayOf(22f, 16f)
+        val passRad = intArrayOf(1, 2)
+        val passGain = floatArrayOf(0.50f, 0.85f)
+        val passClamp = floatArrayOf(18f, 28f)
+        val passThresh = floatArrayOf(1.5f, 2.0f)
         for (pass in 0..1) {
+            val rad = passRad[pass]
             val gain = passGain[pass]
             val lim = passClamp[pass]
+            val thresh = passThresh[pass]
             for (y in 0 until ph) {
-                val ym = max(0, y - 1) * w
+                val ym = max(0, y - rad) * w
                 val yc = y * w
-                val yp = min(ph - 1, y + 1) * w
+                val yp = min(ph - 1, y + rad) * w
                 for (x in 0 until w) {
-                    val xm = max(0, x - 1)
-                    val xp = min(w - 1, x + 1)
+                    val xm = max(0, x - rad)
+                    val xp = min(w - 1, x + rad)
                     val idx = yc + x
                     val c = curY[idx]
                     val blur = (4f * c + curY[yc + xm] + curY[yc + xp] + curY[ym + x] + curY[yp + x]) * 0.125f
                     val diff = c - blur
-                    val boost = if (abs(diff) > 2.0f) (diff * gain).coerceIn(-lim, lim) else 0f
+                    val boost = if (abs(diff) > thresh) (diff * gain).coerceIn(-lim, lim) else 0f
                     nextY[idx] = (c + boost).coerceIn(0f, 255f)
                 }
             }
@@ -862,23 +890,23 @@ class SuperResMerge(
         val out = IntArray(w * (y1 - y0))
         for (y in y0 until y1) {
             val ly = y - py0
-            val ym3 = max(0, ly - 3) * w
+            val ym4 = max(0, ly - 4) * w
             val yc = ly * w
-            val yp3 = min(ph - 1, ly + 3) * w
+            val yp4 = min(ph - 1, ly + 4) * w
             val ym2 = max(0, ly - 2) * w
             val yp2 = min(ph - 1, ly + 2) * w
             val oRow = (y - y0) * w
             for (x in 0 until w) {
                 val i = yc + x
-                val xm3 = max(0, x - 3)
-                val xp3 = min(w - 1, x + 3)
+                val xm4 = max(0, x - 4)
+                val xp4 = min(w - 1, x + 4)
                 val xm2 = max(0, x - 2)
                 val xp2 = min(w - 1, x + 2)
 
                 val yNow = curY[i]
-                val yWide = (2f * yNow + curY[yc + xm3] + curY[yc + xp3] + curY[ym3 + x] + curY[yp3 + x]) / 6f
+                val yWide = (2f * yNow + curY[yc + xm4] + curY[yc + xp4] + curY[ym4 + x] + curY[yp4 + x]) / 6f
                 val dWide = yNow - yWide
-                val yFinal = (yNow + if (abs(dWide) > 3.5f) (dWide * 0.30f).coerceIn(-16f, 16f) else 0f).coerceIn(0f, 255f)
+                val yFinal = (yNow + if (abs(dWide) > 3.5f) (dWide * 0.22f).coerceIn(-14f, 14f) else 0f).coerceIn(0f, 255f)
 
                 val yRef = yBuf[i]
                 var sCb = cbBuf[i] * 2f
