@@ -35,15 +35,15 @@ import android.opengl.Matrix as GlMatrix
 
 // TAU is how slowly the "steady path" follows the real one (bigger = steadier but lags slow pans).
 // shortcut: fixed, make it a setting if the crop slider alone is not enough.
-private const val TAU = 0.5
-internal const val SMALL = 160 // long side, in pixels, of the tiny picture we measure motion on
-private const val SLIDE_SCALE = 2f   // pixels; how fast a vote for sliding loses weight the bigger the movement it claims
+private const val TAU = 0.65
+internal const val SMALL = 240 // long side, in pixels, of the tiny picture we measure motion on (1.5x sharper micro-shake detection)
+private const val SLIDE_SCALE = 3f   // pixels; how fast a vote for sliding loses weight the bigger the movement it claims
 private const val ROLL_SCALE = 0.01f // radians, the same for roll votes
-private const val RANGE = 12  // biggest jump between two frames the measurement looks for, in those pixels
-private const val STILL_PX = 0.35f // tile shift small enough to count as stationary background
-private const val MIN_STILL_BORDER = 3 // textured border tiles locked near zero prove the camera is still
-private const val ACCEL_STILL_MS2 = 0.15f // m/s^2 change from gravity that wakes stabilization (above MEMS noise)
-private const val STILL_HOLD_NS = 250_000_000L // 250 ms of physical stillness before gating vision
+private const val RANGE = 18  // biggest jump between two frames the measurement looks for, in those pixels (same 7.5% frame span)
+private const val STILL_PX = 0.06f // tile shift small enough to count as tripod-still (~0.5 px on 1080p) without swallowing hand tremor
+private const val MIN_STILL_BORDER = 4 // textured border tiles locked near zero prove the camera is truly stationary
+private const val ACCEL_STILL_MS2 = 0.045f // m/s^2 change from gravity that wakes stabilization (catches handheld tremor, sleeps on desk/tripod)
+private const val STILL_HOLD_NS = 600_000_000L // 600 ms of physical stillness before gating vision (prevents handheld false-still)
 
 // Measures how far the picture moved between two tiny grey frames, by sliding brightness profiles against each other.
 // The picture is cut into tiles and each tile is measured on its own; the middle value of all the tiles wins, so a
