@@ -5,47 +5,54 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- Stabilizer viewfinder corner brackets -->
+    <!-- Outer machined lens barrel -->
     <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="3.5"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M31,41 L31,34 Q31,31 34,31 L41,31" />
+        android:fillColor="#1B1D22"
+        android:pathData="M54,27 A27,27 0 1,0 54,81 A27,27 0 1,0 54,27 Z" />
     <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="3.5"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M67,31 L74,31 Q77,31 77,34 L77,41" />
-    <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="3.5"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M31,67 L31,74 Q31,77 34,77 L41,77" />
-    <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="3.5"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M67,77 L74,77 Q77,77 77,74 L77,67" />
+        android:strokeColor="#D4D7DD"
+        android:strokeWidth="1.8"
+        android:pathData="M54,27 A27,27 0 1,0 54,81 A27,27 0 1,0 54,27 Z" />
 
-    <!-- Horizon level ticks (emerald green) -->
+    <!-- Inner optical glass housing -->
     <path
-        android:strokeColor="#34D399"
-        android:strokeWidth="2.8"
+        android:fillColor="#0B0C0F"
+        android:pathData="M54,33 A21,21 0 1,0 54,75 A21,21 0 1,0 54,33 Z" />
+    <path
+        android:strokeColor="#2E323B"
+        android:strokeWidth="1.0"
+        android:pathData="M54,33 A21,21 0 1,0 54,75 A21,21 0 1,0 54,33 Z" />
+
+    <!-- 6-blade precision iris geometry -->
+    <path
+        android:strokeColor="#4B5262"
+        android:strokeWidth="1.25"
+        android:strokeLineCap="butt"
+        android:pathData="M64.26,51.25 L58.06,74.40 M61.51,61.51 L38.36,67.71 M51.25,64.26 L34.30,47.31 M43.74,56.75 L49.94,33.60 M46.49,46.49 L69.64,40.29 M56.75,43.74 L73.70,60.69" />
+
+    <!-- Center optical glass element -->
+    <path
+        android:fillColor="#111622"
+        android:pathData="M54,45 A9,9 0 1,0 54,63 A9,9 0 1,0 54,45 Z" />
+    <path
+        android:strokeColor="#2B364D"
+        android:strokeWidth="0.9"
+        android:pathData="M54,45 A9,9 0 1,0 54,63 A9,9 0 1,0 54,45 Z" />
+
+    <!-- Subtle optical lens-coating reflections -->
+    <path
+        android:strokeColor="#38FFFFFF"
+        android:strokeWidth="1.4"
         android:strokeLineCap="round"
-        android:pathData="M27,54 L34,54 M74,54 L81,54" />
-
-    <!-- Camera lens ring -->
+        android:pathData="M39.32,47.15 A16.20,16.20 0 0,1 48.46,38.78" />
     <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="3.5"
-        android:pathData="M54,39 A15,15 0 1,0 54,69 A15,15 0 1,0 54,39 Z" />
+        android:strokeColor="#7093C5FD"
+        android:strokeWidth="1.4"
+        android:strokeLineCap="round"
+        android:pathData="M48.92,50.44 A6.20,6.20 0 0,1 52.40,48.01" />
 
-    <!-- Warm amber optical core -->
+    <!-- Cinema lens mount index dot at 12 o'clock -->
     <path
-        android:fillColor="#F59E0B"
-        android:pathData="M54,48 A6,6 0 1,0 54,60 A6,6 0 1,0 54,48 Z" />
+        android:fillColor="#E11D48"
+        android:pathData="M54,21.5 A2.1,2.1 0 1,0 54,25.7 A2.1,2.1 0 1,0 54,21.5 Z" />
 </vector>
