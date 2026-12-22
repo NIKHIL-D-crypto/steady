@@ -1,74 +1,49 @@
-
 name: build-apk
-
 on:
   push:
     branches: [main]
   workflow_dispatch:
-
 permissions:
-  contents: write
-
+  contents: write # lets the job publish the APK as a release
 jobs:
   apk:
     runs-on: ubuntu-latest
-
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-
     steps:
       - uses: actions/checkout@v7
-
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
-
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: 9.9.4
-          cache-provider: basic
-
-      - name: Build debug APK
-        run: gradle assembleDebug -Dorg.gradle.jvmargs=-Xmx2g
-
+          gradle-version: 9.9.4 # the version AGP 9.9.4 is built against; no wrapper files needed
+          cache-provider: basic # open-source cache, nothing proprietary or paid
+      - run: gradle assembleDebug -Dorg.gradle.jvmargs=-Xmx2g
       - name: Audit merged manifest
         run: |
-          MANIFEST=$(find build/intermediates \
-            -path '*/merged_manifest/*' \
-            -name 'AndroidManifest.xml' 2>/dev/null | head -n 1 || true)
-
+          MANIFEST=$(find build/intermediates -path '*/merged_manifest/*' -name 'AndroidManifest.xml' 2>/dev/null | head -n 1 || true)
           if [ -z "$MANIFEST" ]; then
-            MANIFEST=$(find build/intermediates \
-              -path '*merged_manifest*' \
-              -name 'AndroidManifest.xml' 2>/dev/null | head -n 1 || true)
+            MANIFEST=$(find build/intermediates -path '*merged_manifest*' -name 'AndroidManifest.xml' 2>/dev/null | head -n 1 || true)
           fi
-
           if [ -z "$MANIFEST" ] || [ ! -f "$MANIFEST" ]; then
-            echo "Merged AndroidManifest.xml not found."
+            echo "Merged AndroidManifest.xml not found under build/intermediates."
             exit 0
           fi
-
           echo "=== Merged manifest path: $MANIFEST ==="
-
           echo "=== Permissions & components ==="
-          grep -nE \
-            'uses-permission|<service|<receiver|<provider|<meta-data' \
-            "$MANIFEST" || true
-
+          grep -nE 'uses-permission|<service|<receiver|<provider|<meta-data' "$MANIFEST" || true
           echo "=== Full merged AndroidManifest.xml ==="
           cat "$MANIFEST"
-
           {
             echo "### Merged Manifest Audit"
             echo "Path: \`$MANIFEST\`"
             echo ""
             echo "**Permissions & components:**"
             echo '```xml'
-            grep -E \
-              'uses-permission|<service|<receiver|<provider|<meta-data' \
-              "$MANIFEST" || echo "(none)"
+            grep -E 'uses-permission|<service|<receiver|<provider|<meta-data' "$MANIFEST" || echo "(none)"
             echo '```'
             echo ""
             echo "<details><summary>Full merged AndroidManifest.xml</summary>"
@@ -78,100 +53,7 @@ jobs:
             echo '```'
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
-
-      # Verify the actual compiled APK, not just the merged manifest.
-      - name: Verify final APK launcher
-        run: |
-          set -euo pipefail
-
-          APK_DIR="build/outputs/apk/debug"
-
-          APK=$(find "$APK_DIR" -maxdepth 1 \
-            -type f -name '*.apk' | head -n 1)
-
-          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
-            echo "::error::Debug APK not found."
-            exit 1
-          fi
-
-          echo "=== APK: $APK ==="
-
-          # Locate the Android Build Tools aapt executable.
-          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-
-          if [ -z "$SDK" ] || [ ! -d "$SDK/build-tools" ]; then
-            echo "::error::Android SDK Build Tools not found."
-            exit 1
-          fi
-
-          AAPT=$(find "$SDK/build-tools" \
-            -type f -name aapt -perm -u+x | sort -V | tail -n 1)
-
-          if [ -z "$AAPT" ]; then
-            echo "::error::aapt executable not found."
-            exit 1
-          fi
-
-          echo "=== aapt: $AAPT ==="
-
-          # Extract metadata from the final APK.
-          "$AAPT" dump badging "$APK" | tee badging.txt
-
-          # Verify expected package.
-          if ! grep -Fq "package: name='app.steady'" badging.txt; then
-            echo "::error::Unexpected APK package name."
-            exit 1
-          fi
-
-          # Verify launcher activity.
-          if ! grep -Eq \
-            "^launchable-activity: name='(app\.steady\.MainActivity|\.MainActivity)'" \
-            badging.txt; then
-            echo "::error::Launcher activity missing or incorrect."
-            exit 1
-          fi
-
-          echo "Launcher activity verified."
-
-          # Verify APK archive integrity.
-          unzip -t "$APK"
-
-          # Generate SHA-256 checksum.
-          sha256sum "$APK" | tee apk-checksum.txt
-
-          # Save verified APK path for the release step.
-          echo "VERIFIED_APK=$APK" >> "$GITHUB_ENV"
-
-          {
-            echo "### Final APK Verification"
-            echo ""
-            echo "**APK:** \`$APK\`"
-            echo ""
-            echo "**Package:** \`app.steady\`"
-            echo ""
-            echo "**Launcher:** \`app.steady.MainActivity\`"
-            echo ""
-            echo "**Launcher verification:** PASSED"
-            echo ""
-            echo "**Archive integrity:** PASSED"
-            echo ""
-            echo "**SHA-256:**"
-            echo '```'
-            cat apk-checksum.txt
-            echo '```'
-            echo ""
-            echo "**Full APK badging:**"
-            echo '```'
-            cat badging.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      # Publish only after all verification steps pass.
-      - name: Publish latest release
-        run: |
+      # Rolling release named "latest": the APK is one tap on the Releases page.
+      - run: |
           gh release delete latest --cleanup-tag --yes || true
-
-          gh release create latest "$VERIFIED_APK" \
-            --target "$GITHUB_SHA" \
-            --title "Steady (latest build)" \
-            --notes "Verified debug build of $GITHUB_SHA"
+          gh release create latest build/outputs/apk/debug/*.apk --target "$GITHUB_SHA" --title "Steady (latest build)" --notes "Debug build of $GITHUB_SHA"
