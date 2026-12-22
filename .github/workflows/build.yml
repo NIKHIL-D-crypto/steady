@@ -19,18 +19,41 @@ jobs:
           java-version: 17
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: 9.9.3 # updated to latest stable release
+          gradle-version: 9.1.0 # the version AGP 9.0.1 is built against; no wrapper files needed
           cache-provider: basic # open-source cache, nothing proprietary or paid
-      
       - run: gradle assembleDebug -Dorg.gradle.jvmargs=-Xmx2g
-
-      # Save the APK as a downloadable artifact in the GitHub UI
-      - uses: actions/upload-artifact@v4
-        with:
-          name: debug-apk
-          path: build/outputs/apk/debug/*.apk
-
+      - name: Audit merged manifest
+        run: |
+          MANIFEST=$(find build/intermediates -path '*/merged_manifest/*' -name 'AndroidManifest.xml' 2>/dev/null | head -n 1 || true)
+          if [ -z "$MANIFEST" ]; then
+            MANIFEST=$(find build/intermediates -path '*merged_manifest*' -name 'AndroidManifest.xml' 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -z "$MANIFEST" ] || [ ! -f "$MANIFEST" ]; then
+            echo "Merged AndroidManifest.xml not found under build/intermediates."
+            exit 0
+          fi
+          echo "=== Merged manifest path: $MANIFEST ==="
+          echo "=== Permissions & components ==="
+          grep -nE 'uses-permission|<service|<receiver|<provider|<meta-data' "$MANIFEST" || true
+          echo "=== Full merged AndroidManifest.xml ==="
+          cat "$MANIFEST"
+          {
+            echo "### Merged Manifest Audit"
+            echo "Path: \`$MANIFEST\`"
+            echo ""
+            echo "**Permissions & components:**"
+            echo '```xml'
+            grep -E 'uses-permission|<service|<receiver|<provider|<meta-data' "$MANIFEST" || echo "(none)"
+            echo '```'
+            echo ""
+            echo "<details><summary>Full merged AndroidManifest.xml</summary>"
+            echo ""
+            echo '```xml'
+            cat "$MANIFEST"
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+      # Rolling release named "latest": the APK is one tap on the Releases page.
       - run: |
           gh release delete latest --cleanup-tag --yes || true
           gh release create latest build/outputs/apk/debug/*.apk --target "$GITHUB_SHA" --title "Steady (latest build)" --notes "Debug build of $GITHUB_SHA"
-          
