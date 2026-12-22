@@ -35,15 +35,15 @@ import android.opengl.Matrix as GlMatrix
 
 // TAU is how slowly the "steady path" follows the real one (bigger = steadier but lags slow pans).
 // shortcut: fixed, make it a setting if the crop slider alone is not enough.
-private const val TAU = 1.6
+private const val TAU = 0.65
 internal const val SMALL = 240 // long side, in pixels, of the tiny picture we measure motion on (1.5x sharper micro-shake detection)
 private const val SLIDE_SCALE = 3f   // pixels; how fast a vote for sliding loses weight the bigger the movement it claims
 private const val ROLL_SCALE = 0.01f // radians, the same for roll votes
 private const val RANGE = 18  // biggest jump between two frames the measurement looks for, in those pixels (same 7.5% frame span)
-private const val STILL_PX = 0.04f // tile shift small enough to count as tripod-still (~0.3 px on 1080p) without swallowing hand tremor
-private const val MIN_STILL_BORDER = 5 // textured border tiles locked near zero prove the camera is truly stationary
-private const val ACCEL_STILL_MS2 = 0.025f // m/s^2 change from gravity (only sleeps on a desk/tripod, never in a human hand)
-private const val STILL_HOLD_NS = 1_000_000_000L // 1.0 s of physical stillness before gating vision
+private const val STILL_PX = 0.06f // tile shift small enough to count as tripod-still (~0.5 px on 1080p) without swallowing hand tremor
+private const val MIN_STILL_BORDER = 4 // textured border tiles locked near zero prove the camera is truly stationary
+private const val ACCEL_STILL_MS2 = 0.045f // m/s^2 change from gravity that wakes stabilization (catches handheld tremor, sleeps on desk/tripod)
+private const val STILL_HOLD_NS = 600_000_000L // 600 ms of physical stillness before gating vision (prevents handheld false-still)
 
 // Measures how far the picture moved between two tiny grey frames, by sliding brightness profiles against each other.
 // The picture is cut into tiles and each tile is measured on its own; the middle value of all the tiles wins, so a
@@ -189,8 +189,7 @@ class ShiftEstimator(private val w: Int, private val h: Int) {
             var sum = 0f
             var count = 0
             for (i in max(0, s) until min(n, n + s)) {
-                val diff = cur[i] - prev[i - s]
-                sum += diff * diff
+                sum += abs(cur[i] - prev[i - s])
                 count++
             }
             val c = sum / max(count, 1)
@@ -202,17 +201,17 @@ class ShiftEstimator(private val w: Int, private val h: Int) {
             }
         }
         val mean = total / cost.size
-        // Subtly textured still walls/desks still dip sharply at s=0; keep them as 0-votes instead of NaN.
-        val subtleStill = bestS == 0 && mean >= 64f && mean - best >= 0.65f * mean
-        // SSD (L2) gives an unbiased quadratic bowl for sub-pixel interpolation without L1 pixel-locking.
-        if (!subtleStill && (mean < 144f || mean - best < 0.50f * mean)) return Float.NaN
+        // Subtly textured still walls/desks (mean 8..20) still dip sharply at s=0; keep them as 0-votes instead of NaN.
+        val subtleStill = bestS == 0 && mean >= 8f && mean - best >= 0.5f * mean
+        // A flat picture, or no clear winner among the candidates: better to say "no movement" than to guess.
+        if (!subtleStill && (mean < 20f || mean - best < 0.35f * mean)) return Float.NaN
         val k = bestS + RANGE
         if (k in 1 until cost.size - 1) {
             val a = cost[k - 1]
             val b = cost[k]
             val c = cost[k + 1]
             val d = a - 2 * b + c
-            if (d > 0f) return bestS + 0.5f * (a - c) / d // unbiased parabolic sub-pixel minimum
+            if (d > 0f) return bestS + 0.5f * (a - c) / d // sub-pixel: the bottom of the curve through the 3 costs
         }
         return bestS.toFloat()
     }
@@ -235,6 +234,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
     @Volatile var look = Look.NONE
     @Volatile var framesDrawn = 0
     @Volatile private var resetPending = true
+    @Volatile private var released = false
 
     private val thread = HandlerThread("steady-gl").apply { start() }
     private val handler = Handler(thread.looper)
@@ -328,6 +328,10 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
     private var windowStartNs = 0L
 
     override fun onInputSurface(request: SurfaceRequest) {
+        if (released) {
+            request.willNotProvideSurface()
+            return
+        }
         try {
             ensureGl()
             val st = SurfaceTexture(texId)
@@ -343,11 +347,15 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
             current = st
         } catch (e: Exception) {
             request.willNotProvideSurface()
-            onMetrics("Stabilizer error: ${e.message}")
+            if (!released) onMetrics("Stabilizer error: ${e.message}")
         }
     }
 
     override fun onOutputSurface(surfaceOutput: SurfaceOutput) {
+        if (released) {
+            surfaceOutput.close()
+            return
+        }
         try {
             ensureGl()
             val surface = surfaceOutput.getSurface(executor) { removeOutput(surfaceOutput) }
@@ -358,7 +366,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
             outs.add(Out(surfaceOutput, eglSurface, size.width, size.height))
         } catch (e: Exception) {
             surfaceOutput.close()
-            onMetrics("Stabilizer error: ${e.message}")
+            if (!released) onMetrics("Stabilizer error: ${e.message}")
         }
     }
 
@@ -372,7 +380,10 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
     }
 
     private fun draw(st: SurfaceTexture) {
+        if (released || display == EGL14.EGL_NO_DISPLAY || current !== st) return
         try {
+            // Rebind our pbuffer before updateTexImage so a torn-down output surface never breaks the EGL context.
+            if (!EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)) return
             st.updateTexImage()
             st.getTransformMatrix(texMatrix)
             val frameNs = st.timestamp
@@ -413,7 +424,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
             if (outs.isNotEmpty()) framesDrawn++ // frames with nowhere to go do not count as a working stabilizer
             countFrame()
         } catch (e: Exception) {
-            onMetrics("Stabilizer error: ${e.message}")
+            if (!released) onMetrics("Stabilizer error: ${e.message}")
         }
     }
 
@@ -454,14 +465,14 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         val keep = exp(-dt / TAU).toFloat()
         // Roll may use up to half the crop room; turning costs the most room along the picture's long side.
         val rollLimit = (z - 1f) / 2f * min(smallW, smallH) / max(smallW, smallH)
-        fixR = max(-rollLimit, min(rollLimit, keep * fixR - motion[2]))
+        fixR = max(-rollLimit, min(rollLimit, keep * (fixR - motion[2])))
         // What is left for sliding; beyond this the edge of the camera picture would show.
         val c = cos(fixR)
         val sn = abs(sin(fixR))
         val limitS = (z - c - sn * smallH / smallW) / 2f
         val limitT = (z - c - sn * smallW / smallH) / 2f
-        fixS = max(-limitS, min(limitS, keep * fixS - z * motion[0] / smallW))
-        fixT = max(-limitT, min(limitT, keep * fixT - z * motion[1] / smallH))
+        fixS = max(-limitS, min(limitS, keep * (fixS - z * motion[0] / smallW)))
+        fixT = max(-limitT, min(limitT, keep * (fixT - z * motion[1] / smallH)))
     }
 
     private fun bindQuad(pos: Int, tex: Int) {
@@ -495,7 +506,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         if (windowStartNs == 0L) windowStartNs = now
         if (now - windowStartNs >= 1_000_000_000L) {
             val fps = frames * 1e9 / (now - windowStartNs)
-            onMetrics(
+            if (!released) onMetrics(
                 "Steady stage: %.0f fps%s | shake %+.1f,%+.1f | slide %+.1f%%,%+.1f%% | roll %+.2f°"
                     .format(fps, if (enabled && isStill) " [STILL]" else "", motion[0], motion[1], fixS * 100, fixT * 100, Math.toDegrees(fixR.toDouble()))
             )
@@ -607,9 +618,16 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
     }
 
     fun release() {
+        released = true
         handler.post {
             sensors?.unregisterListener(accelListener)
+            current?.setOnFrameAvailableListener(null)
             if (display != EGL14.EGL_NO_DISPLAY) {
+                if (fbo != 0 && EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)) {
+                    GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
+                    GLES20.glDeleteTextures(1, intArrayOf(analysisTex), 0)
+                    fbo = 0
+                }
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                 outs.forEach {
                     EGL14.eglDestroySurface(display, it.eglSurface)

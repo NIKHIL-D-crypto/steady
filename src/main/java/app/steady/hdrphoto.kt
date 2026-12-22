@@ -22,6 +22,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -69,9 +71,13 @@ fun saveToPictures(context: Context, file: File, name: String, mime: String = "i
     }
     val resolver = context.contentResolver
     val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
-    val copied = resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } } != null
+    val copied = try {
+        resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } } != null
+    } catch (_: Exception) {
+        false
+    }
     if (!copied) {
-        resolver.delete(uri, null, null)
+        runCatching { resolver.delete(uri, null, null) }
         return false
     }
     values.clear()
@@ -284,10 +290,116 @@ class BurstShooter(
     }
 }
 
-// Captures an unprocessed RAW (DNG) image directly via CameraX and copies it into Pictures/Steady.
+private fun isJpegFile(file: File): Boolean = runCatching {
+    file.inputStream().use { inp -> inp.read() == 0xFF && inp.read() == 0xD8 }
+}.getOrDefault(false)
+
+// Captures an unprocessed RAW (DNG) or simultaneous RAW+JPEG pair via CameraX into Pictures/Steady.
 class RawShooter(
     private val context: Context,
     private val capture: ImageCapture,
+    private val handler: Handler,
+    private val mainExecutor: Executor,
+    private val say: (String) -> Unit,
+    private val finished: (String) -> Unit,
+    private val saveJpeg: Boolean = false,
+) {
+    private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+    fun start() {
+        say("Steadying…")
+        waitUntilSteady(context, handler) { captureNow() }
+    }
+
+    private fun captureNow() {
+        if (!saveJpeg) {
+            say("Capturing RAW…")
+            val file = File(context.cacheDir, "raw_$stamp.dng")
+            val options = ImageCapture.OutputFileOptions.Builder(file).build()
+            capture.takePicture(options, mainExecutor, object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    say("Saving DNG…")
+                    Thread {
+                        var message: String
+                        try {
+                            val mb = file.length() / (1024.0 * 1024.0)
+                            val name = "STEADY_RAW_$stamp.dng"
+                            val ok = saveToPictures(context, file, name, "image/x-adobe-dng")
+                            message = if (ok) "Saved $name to Pictures/Steady\n%.1f MB DNG (open in Lightroom/Snapseed)".format(mb)
+                            else "Saving the RAW file failed"
+                        } catch (e: Exception) {
+                            message = "RAW save failed: ${e.message}"
+                        } finally {
+                            file.delete()
+                        }
+                        handler.post { finished(message) }
+                    }.start()
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    file.delete()
+                    finished("RAW capture failed: ${exception.message}")
+                }
+            })
+            return
+        }
+
+        say("Capturing RAW+JPEG…")
+        val fileA = File(context.cacheDir, "raw_${stamp}_a.bin")
+        val fileB = File(context.cacheDir, "raw_${stamp}_b.bin")
+        val rawOptions = ImageCapture.OutputFileOptions.Builder(fileA).build()
+        val jpgOptions = ImageCapture.OutputFileOptions.Builder(fileB).build()
+        val saved = AtomicInteger(0)
+        val done = AtomicBoolean(false)
+        capture.takePicture(rawOptions, jpgOptions, mainExecutor, object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                if (saved.incrementAndGet() < 2) return
+                if (!done.compareAndSet(false, true)) return
+                say("Saving RAW+JPEG…")
+                Thread {
+                    var message: String
+                    try {
+                        // Identify JPEG by SOI magic bytes so DNG and JPEG extensions can never be swapped.
+                        val (jpgFile, dngFile) = if (isJpegFile(fileA) && !isJpegFile(fileB)) fileA to fileB else fileB to fileA
+                        val dngMb = dngFile.length() / (1024.0 * 1024.0)
+                        val jpgMb = jpgFile.length() / (1024.0 * 1024.0)
+                        val dngName = "STEADY_RAW_$stamp.dng"
+                        val jpgName = "STEADY_RAW_$stamp.jpg"
+                        val okDng = saveToPictures(context, dngFile, dngName, "image/x-adobe-dng")
+                        val okJpg = saveToPictures(context, jpgFile, jpgName, "image/jpeg")
+                        message = when {
+                            okDng && okJpg -> "Saved $dngName + $jpgName to Pictures/Steady\n%.1f MB DNG + %.1f MB JPEG".format(dngMb, jpgMb)
+                            okDng -> "Saved $dngName to Pictures/Steady (JPEG copy failed)"
+                            okJpg -> "Saved $jpgName to Pictures/Steady (DNG copy failed)"
+                            else -> "Saving the RAW+JPEG files failed"
+                        }
+                    } catch (e: Exception) {
+                        message = "RAW+JPEG save failed: ${e.message}"
+                    } finally {
+                        fileA.delete()
+                        fileB.delete()
+                    }
+                    handler.post { finished(message) }
+                }.start()
+            }
+
+            override fun onError(exception: ImageCaptureException) {
+                if (!done.compareAndSet(false, true)) return
+                fileA.delete()
+                fileB.delete()
+                finished("RAW+JPEG capture failed: ${exception.message}")
+            }
+        })
+    }
+}
+
+// Captures a single hardware-processed JPEG (Ultra HDR or OEM CameraX Extension) without re-encoding,
+// preserving Ultra HDR gain maps and OEM metadata intact.
+class SinglePhotoShooter(
+    private val context: Context,
+    private val capture: ImageCapture,
+    private val modeTag: String,
+    private val modeLabel: String,
     private val handler: Handler,
     private val mainExecutor: Executor,
     private val say: (String) -> Unit,
@@ -301,22 +413,33 @@ class RawShooter(
     }
 
     private fun captureNow() {
-        say("Capturing RAW…")
-        val file = File(context.cacheDir, "raw_$stamp.dng")
+        say("Capturing $modeLabel…")
+        val started = System.currentTimeMillis()
+        val file = File(context.cacheDir, "${modeTag.lowercase(Locale.US)}_$stamp.jpg")
         val options = ImageCapture.OutputFileOptions.Builder(file).build()
         capture.takePicture(options, mainExecutor, object : ImageCapture.OnImageSavedCallback {
+            override fun onCaptureProcessProgressed(progress: Int) {
+                say("Processing $modeLabel… $progress%")
+            }
+
             override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                say("Saving DNG…")
+                say("Saving $modeLabel…")
                 Thread {
                     var message: String
                     try {
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeFile(file.absolutePath, bounds)
                         val mb = file.length() / (1024.0 * 1024.0)
-                        val name = "STEADY_RAW_$stamp.dng"
-                        val ok = saveToPictures(context, file, name, "image/x-adobe-dng")
-                        message = if (ok) "Saved $name to Pictures/Steady\n%.1f MB DNG (open in Lightroom/Snapseed)".format(mb)
-                        else "Saving the RAW file failed"
+                        val name = "STEADY_${modeTag}_$stamp.jpg"
+                        val ok = saveToPictures(context, file, name, "image/jpeg")
+                        val secs = (System.currentTimeMillis() - started) / 1000.0
+                        message = if (ok) {
+                            "Saved $name to Pictures/Steady\n${bounds.outWidth}x${bounds.outHeight} ($modeLabel, %.1f MB) in %.1f s".format(mb, secs)
+                        } else {
+                            "Saving the $modeLabel photo failed"
+                        }
                     } catch (e: Exception) {
-                        message = "RAW save failed: ${e.message}"
+                        message = "$modeLabel save failed: ${e.message}"
                     } finally {
                         file.delete()
                     }
@@ -326,7 +449,7 @@ class RawShooter(
 
             override fun onError(exception: ImageCaptureException) {
                 file.delete()
-                finished("RAW capture failed: ${exception.message}")
+                finished("$modeLabel capture failed: ${exception.message}")
             }
         })
     }
@@ -474,12 +597,44 @@ internal fun waitUntilSteady(context: Context, handler: Handler, maxWaitMs: Long
     handler.postDelayed(finish, maxWaitMs)
 }
 
-// Keeps the camera's own record of orientation and time, so the gallery shows the photo the right way up.
+// Preserves camera orientation, timestamps, and exposure/lens metadata on merged outputs.
 internal fun copyExif(from: File, to: File) {
-    val src = ExifInterface(from.absolutePath)
-    val dst = ExifInterface(to.absolutePath)
-    for (tag in listOf(ExifInterface.TAG_ORIENTATION, ExifInterface.TAG_DATETIME, ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL)) {
-        src.getAttribute(tag)?.let { dst.setAttribute(tag, it) }
+    runCatching {
+        val src = ExifInterface(from.absolutePath)
+        val dst = ExifInterface(to.absolutePath)
+        val tags = listOf(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.TAG_DATETIME,
+            ExifInterface.TAG_DATETIME_ORIGINAL,
+            ExifInterface.TAG_DATETIME_DIGITIZED,
+            ExifInterface.TAG_SUBSEC_TIME,
+            ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+            ExifInterface.TAG_MAKE,
+            ExifInterface.TAG_MODEL,
+            ExifInterface.TAG_EXPOSURE_TIME,
+            ExifInterface.TAG_F_NUMBER,
+            ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+            ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
+            ExifInterface.TAG_FOCAL_LENGTH,
+            ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+            ExifInterface.TAG_WHITE_BALANCE,
+            ExifInterface.TAG_FLASH,
+            ExifInterface.TAG_METERING_MODE,
+            ExifInterface.TAG_EXPOSURE_PROGRAM,
+            ExifInterface.TAG_COLOR_SPACE,
+            ExifInterface.TAG_DIGITAL_ZOOM_RATIO,
+            ExifInterface.TAG_GPS_LATITUDE,
+            ExifInterface.TAG_GPS_LATITUDE_REF,
+            ExifInterface.TAG_GPS_LONGITUDE,
+            ExifInterface.TAG_GPS_LONGITUDE_REF,
+            ExifInterface.TAG_GPS_ALTITUDE,
+            ExifInterface.TAG_GPS_ALTITUDE_REF,
+            ExifInterface.TAG_GPS_TIMESTAMP,
+            ExifInterface.TAG_GPS_DATESTAMP,
+        )
+        for (tag in tags) {
+            src.getAttribute(tag)?.let { dst.setAttribute(tag, it) }
+        }
+        dst.saveAttributes()
     }
-    dst.saveAttributes()
 }

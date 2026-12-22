@@ -176,9 +176,13 @@ fun saveToMovies(context: Context, file: File, name: String): Boolean {
     }
     val resolver = context.contentResolver
     val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return false
-    val copied = resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } } != null
+    val copied = try {
+        resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } } != null
+    } catch (_: Exception) {
+        false
+    }
     if (!copied) {
-        resolver.delete(uri, null, null)
+        runCatching { resolver.delete(uri, null, null) }
         return false
     }
     values.clear()

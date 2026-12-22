@@ -57,6 +57,7 @@ import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.extensions.ExtensionMode
+import androidx.camera.extensions.ExtensionSessionConfig
 import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.MediaStoreOutputOptions
@@ -76,6 +77,13 @@ private enum class Stab(val label: String) {
     OS_VIDEO("phone's own, on for video only (preview may not be stabilized)"),
     OWN("Steady's own, measured from the picture"),
     OFF("off (not supported, or refused, by this phone)")
+}
+
+private enum class HdrEngine(val label: String, val tag: String) {
+    STEADY("STEADY", "HDR"),
+    ULTRA_HDR("ULTRA HDR", "UHDR"),
+    OEM_HDR("OEM HDR", "OEMHDR"),
+    OEM_NIGHT("OEM NIGHT", "NIGHT"),
 }
 
 class MainActivity : ComponentActivity() {
@@ -137,6 +145,16 @@ class MainActivity : ComponentActivity() {
     private var stabLine = ""
     private var extensionsLine = ""
     private var extensionsProbed = false
+    private var extensionsManager: ExtensionsManager? = null
+    private var oemHdrAvailable = false
+    private var oemNightAvailable = false
+    private var ultraHdrSupported = false
+    private var rawSupported = false
+    private var rawJpegSupported = false
+    private var rawPlusJpeg = true
+    private var rawBoundWithJpeg = false
+    private var hdrEngine = HdrEngine.STEADY
+    private var boundHdrEngine = HdrEngine.STEADY
     private var metrics = ""
     private var message = ""
     private var powerLine = ""
@@ -298,6 +316,7 @@ class MainActivity : ComponentActivity() {
         val keep = message
         processor?.release()
         processor = null
+        metrics = ""
         bind(provider)
         processor?.enabled = enabled
         showLeftAction()
@@ -405,6 +424,8 @@ class MainActivity : ComponentActivity() {
         teleportZoom = prefs.getInt("teleport_zoom", 20).coerceIn(15, 60)
         enhance = Enhance.entries.getOrElse(prefs.getInt("enhance", 1)) { Enhance.LIGHT }
         look = Look.entries.getOrElse(prefs.getInt("look", 0)) { Look.NONE }
+        rawPlusJpeg = prefs.getBoolean("raw_plus_jpeg", true)
+        hdrEngine = HdrEngine.entries.getOrElse(prefs.getInt("hdr_engine", 0)) { HdrEngine.STEADY }
 
         previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
 
@@ -462,22 +483,43 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        // Bottom left action: STAB ON/OFF in VIDEO, quick 2x/3x/4x/6x preset in TELEPORT.
+        // Bottom left action: STAB in VIDEO, zoom preset in TELEPORT, HDR engine in HDR, RAW+JPG toggle in RAW.
         leftAction = makePill("STAB ON") {
-            if (shot == Shot.VIDEO) {
-                processor?.let { it.enabled = !it.enabled }
-                showLeftAction()
-            } else if (shot == Shot.TELEPORT) {
-                val nextPreset = when {
-                    teleportZoom < 20 -> 20
-                    teleportZoom < 30 -> 30
-                    teleportZoom < 40 -> 40
-                    teleportZoom < 60 -> 60
-                    else -> 20
+            if (recording != null || busy) return@makePill
+            when (shot) {
+                Shot.VIDEO -> {
+                    processor?.let { it.enabled = !it.enabled }
+                    showLeftAction()
                 }
-                cropBar.progress = nextPreset
-                setTeleportZoom(nextPreset)
-                showLeftAction()
+                Shot.TELEPORT -> {
+                    val nextPreset = when {
+                        teleportZoom < 20 -> 20
+                        teleportZoom < 30 -> 30
+                        teleportZoom < 40 -> 40
+                        teleportZoom < 60 -> 60
+                        else -> 20
+                    }
+                    cropBar.progress = nextPreset
+                    setTeleportZoom(nextPreset)
+                    showLeftAction()
+                }
+                Shot.HDR -> {
+                    val opts = availableHdrEngines()
+                    if (opts.size > 1) {
+                        val cur = opts.indexOf(boundHdrEngine).coerceAtLeast(0)
+                        hdrEngine = opts[(cur + 1) % opts.size]
+                        prefs.edit().putInt("hdr_engine", hdrEngine.ordinal).apply()
+                        rebind()
+                    }
+                }
+                Shot.RAW -> {
+                    if (rawSupported && rawJpegSupported) {
+                        rawPlusJpeg = !rawPlusJpeg
+                        prefs.edit().putBoolean("raw_plus_jpeg", rawPlusJpeg).apply()
+                        rebind()
+                    }
+                }
+                else -> {}
             }
         }
 
@@ -925,6 +967,18 @@ class MainActivity : ComponentActivity() {
         }, mainExecutor)
     }
 
+    private fun availableHdrEngines(): List<HdrEngine> = buildList {
+        add(HdrEngine.STEADY)
+        if (ultraHdrSupported) add(HdrEngine.ULTRA_HDR)
+        if (oemHdrAvailable) add(HdrEngine.OEM_HDR)
+        if (oemNightAvailable) add(HdrEngine.OEM_NIGHT)
+    }
+
+    private fun activeHdrEngine(): HdrEngine {
+        val opts = availableHdrEngines()
+        return if (hdrEngine in opts) hdrEngine else HdrEngine.STEADY
+    }
+
     private fun showLeftAction() {
         when (shot) {
             Shot.VIDEO -> {
@@ -942,6 +996,31 @@ class MainActivity : ComponentActivity() {
                 leftAction.alpha = 1f
                 leftAction.text = "%.1fx".format(teleportZoom / 10f)
                 stylePill(leftAction, true, colAmber)
+            }
+            Shot.HDR -> {
+                val opts = availableHdrEngines()
+                if (opts.size > 1) {
+                    leftAction.visibility = View.VISIBLE
+                    leftAction.isEnabled = true
+                    leftAction.alpha = 1f
+                    leftAction.text = boundHdrEngine.label
+                    stylePill(leftAction, boundHdrEngine != HdrEngine.STEADY, colAmber)
+                } else {
+                    leftAction.visibility = View.INVISIBLE
+                    leftAction.isEnabled = false
+                }
+            }
+            Shot.RAW -> {
+                if (rawSupported && rawJpegSupported) {
+                    leftAction.visibility = View.VISIBLE
+                    leftAction.isEnabled = true
+                    leftAction.alpha = 1f
+                    leftAction.text = if (rawBoundWithJpeg) "RAW+JPG" else "RAW"
+                    stylePill(leftAction, rawBoundWithJpeg, colAmber)
+                } else {
+                    leftAction.visibility = View.INVISIBLE
+                    leftAction.isEnabled = false
+                }
             }
             else -> {
                 leftAction.visibility = View.INVISIBLE
@@ -971,7 +1050,10 @@ class MainActivity : ComponentActivity() {
         future.addListener({
             extensionsLine = try {
                 val mgr = future.get()
+                extensionsManager = mgr
                 val sel = CameraSelector.DEFAULT_BACK_CAMERA
+                oemHdrAvailable = mgr.isExtensionAvailable(sel, ExtensionMode.HDR)
+                oemNightAvailable = mgr.isExtensionAvailable(sel, ExtensionMode.NIGHT)
                 val modes = listOf(
                     "AUTO" to ExtensionMode.AUTO,
                     "HDR" to ExtensionMode.HDR,
@@ -982,7 +1064,14 @@ class MainActivity : ComponentActivity() {
                 val supported = modes.filter { (_, m) -> mgr.isExtensionAvailable(sel, m) }.map { it.first }
                 "Extensions (back): " + if (supported.isEmpty()) "none" else supported.joinToString(", ")
             } catch (e: Exception) {
+                extensionsManager = null
+                oemHdrAvailable = false
+                oemNightAvailable = false
                 "Extensions (back): unavailable (${e.message})"
+            }
+            if (shot == Shot.HDR) {
+                if (!busy && recording == null && activeHdrEngine() != boundHdrEngine) rebind()
+                else showLeftAction()
             }
             if (showInfo) render()
         }, mainExecutor)
@@ -1087,53 +1176,152 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // shortcut: Kotlin photo pipelines cap capture size by device RAM until Step 3 moves merging to native C++.
+    private fun photoResolutionStrategy(directSingleShot: Boolean): ResolutionStrategy {
+        if (directSingleShot) return ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY
+        val am = getSystemService(ActivityManager::class.java)
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+        val totalBytes = memInfo.totalMem
+        val largeHeapMb = am?.largeMemoryClass ?: 256
+        val target = when {
+            (totalBytes > 0L && totalBytes < 3_500_000_000L) || largeHeapMb < 256 -> Size(3264, 2448)
+            (totalBytes > 0L && totalBytes < 5_500_000_000L) || largeHeapMb < 384 -> Size(4096, 3072)
+            else -> Size(4608, 3456)
+        }
+        return ResolutionStrategy(target, ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+    }
+
+    private fun buildStandardPhotoCapture(
+        fastBurst: Boolean,
+        directSingleShot: Boolean,
+        ultraHdr: Boolean = false,
+    ): ImageCapture = ImageCapture.Builder()
+        .setCaptureMode(
+            if (fastBurst) ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+            else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+        )
+        .setJpegQuality(97)
+        .apply {
+            if (ultraHdr) setOutputFormat(ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR)
+        }
+        .setResolutionSelector(
+            ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(photoResolutionStrategy(directSingleShot))
+                .build()
+        )
+        .build()
+
     private fun bindPhoto(provider: ProcessCameraProvider, selector: CameraSelector) {
+        metrics = ""
         val preview = Preview.Builder().build()
         val info = provider.getCameraInfo(selector)
-        val rawSupported = ImageCapture.OUTPUT_FORMAT_RAW in
-            ImageCapture.getImageCaptureCapabilities(info).supportedOutputFormats
-        val capture = if (shot == Shot.RAW) {
-            if (!rawSupported) null
-            else ImageCapture.Builder()
-                .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW)
-                .build()
-        } else {
-            val fastBurst = shot == Shot.TELEPORT || shot == Shot.DETAIL
-            ImageCapture.Builder()
-                .setCaptureMode(
-                    if (fastBurst) ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                    else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-                )
-                .setJpegQuality(97)
-                .setResolutionSelector(
-                    ResolutionSelector.Builder()
-                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                        .setResolutionStrategy(
-                            ResolutionStrategy(Size(4096, 3072), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
-                        )
+        val formats = ImageCapture.getImageCaptureCapabilities(info).supportedOutputFormats
+        rawSupported = ImageCapture.OUTPUT_FORMAT_RAW in formats
+        rawJpegSupported = ImageCapture.OUTPUT_FORMAT_RAW_JPEG in formats
+        ultraHdrSupported = ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR in formats
+
+        var activeEngine = if (shot == Shot.HDR) activeHdrEngine() else HdrEngine.STEADY
+        var useRawJpeg = false
+        var capture: ImageCapture? = when (shot) {
+            Shot.RAW -> when {
+                rawJpegSupported && rawPlusJpeg -> {
+                    useRawJpeg = true
+                    ImageCapture.Builder()
+                        .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
+                        .setJpegQuality(97)
                         .build()
-                )
-                .build()
+                }
+                rawSupported -> ImageCapture.Builder()
+                    .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW)
+                    .build()
+                else -> null
+            }
+            Shot.HDR -> buildStandardPhotoCapture(
+                fastBurst = false,
+                directSingleShot = activeEngine != HdrEngine.STEADY,
+                ultraHdr = activeEngine == HdrEngine.ULTRA_HDR,
+            )
+            else -> buildStandardPhotoCapture(
+                fastBurst = shot == Shot.TELEPORT || shot == Shot.DETAIL,
+                directSingleShot = false,
+            )
         }
         preview.setSurfaceProvider(previewView.surfaceProvider)
         try {
             provider.unbindAll()
-            camera = if (capture != null) provider.bindToLifecycle(this, selector, preview, capture)
-            else provider.bindToLifecycle(this, selector, preview)
+            val extMode = when (activeEngine) {
+                HdrEngine.OEM_HDR -> ExtensionMode.HDR
+                HdrEngine.OEM_NIGHT -> ExtensionMode.NIGHT
+                else -> null
+            }
+            val mgr = extensionsManager
+            var boundViaExt = false
+            if (shot == Shot.HDR && extMode != null && mgr != null && capture != null &&
+                mgr.isExtensionAvailable(selector, extMode)
+            ) {
+                val extConfig = ExtensionSessionConfig(extMode, mgr, preview, capture)
+                val supported = runCatching {
+                    provider.getCameraInfo(selector, extConfig).isSessionConfigSupported(extConfig)
+                }.getOrDefault(false)
+                if (supported) {
+                    val bound = runCatching { provider.bindToLifecycle(this, selector, extConfig) }.getOrNull()
+                    if (bound != null) {
+                        camera = bound
+                        boundViaExt = true
+                    }
+                }
+                if (!boundViaExt) {
+                    // Fall back cleanly to Steady's own HDR bracket when the OEM extension rejects this config.
+                    activeEngine = HdrEngine.STEADY
+                    capture = buildStandardPhotoCapture(fastBurst = false, directSingleShot = false)
+                }
+            }
+            if (!boundViaExt) {
+                camera = if (capture != null) {
+                    try {
+                        provider.bindToLifecycle(this, selector, preview, capture)
+                    } catch (e: Exception) {
+                        when {
+                            shot == Shot.HDR && activeEngine == HdrEngine.ULTRA_HDR -> {
+                                activeEngine = HdrEngine.STEADY
+                                capture = buildStandardPhotoCapture(fastBurst = false, directSingleShot = false)
+                                provider.bindToLifecycle(this, selector, preview, capture)
+                            }
+                            shot == Shot.RAW && useRawJpeg && rawSupported -> {
+                                useRawJpeg = false
+                                capture = ImageCapture.Builder().setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW).build()
+                                provider.bindToLifecycle(this, selector, preview, capture)
+                            }
+                            else -> throw e
+                        }
+                    }
+                } else {
+                    provider.bindToLifecycle(this, selector, preview)
+                }
+            }
         } catch (e: Exception) {
             showStatus("Camera error: ${e.message}")
             return
         }
         processor = null
         photo = capture
+        rawBoundWithJpeg = useRawJpeg
+        boundHdrEngine = activeEngine
         syncLight()
         syncProLimits()
         stabLine = when (shot) {
             Shot.PORTRAIT -> "Photo mode: PORTRAIT (subject bokeh blur)"
             Shot.DETAIL -> "Photo mode: DETAIL (4-frame low-noise burst stack)"
             Shot.TELEPORT -> "Photo mode: TELEPORT (4-frame fast telephoto stack)"
-            Shot.RAW -> "Photo mode: RAW (unprocessed DNG)"
-            else -> "Photo mode: HDR (normal, then 2 stops darker and brighter)"
+            Shot.RAW -> if (rawBoundWithJpeg) "Photo mode: RAW+JPEG (DNG + preview JPEG)" else "Photo mode: RAW (unprocessed DNG)"
+            else -> when (boundHdrEngine) {
+                HdrEngine.ULTRA_HDR -> "Photo mode: ULTRA HDR (native JPEG_R gain map)"
+                HdrEngine.OEM_HDR -> "Photo mode: OEM HDR (CameraX Extension)"
+                HdrEngine.OEM_NIGHT -> "Photo mode: OEM NIGHT (CameraX Extension)"
+                HdrEngine.STEADY -> "Photo mode: HDR (normal, then 2 stops darker and brighter)"
+            }
         } + "\n" + capabilityReport()
         if (shot == Shot.PORTRAIT) {
             cropBar.min = 10
@@ -1189,22 +1377,28 @@ class MainActivity : ComponentActivity() {
         if (busy) return
         busy = true
         updateShutterVisual()
-        meter.start("RAW")
-        RawShooter(this, cap, handler, mainExecutor, { showStatus(it) }) { finishPhoto(it) }.start()
+        meter.start(if (rawBoundWithJpeg) "RAW+JPG" else "RAW")
+        RawShooter(this, cap, handler, mainExecutor, { showStatus(it) }, { finishPhoto(it) }, rawBoundWithJpeg).start()
     }
 
     private fun shootHdr() {
         val cam = camera ?: return
         val cap = photo ?: return
         if (busy) return
-        if (proOn && (isoBar.progress > 0 || shutterBar.progress > 0)) {
+        if (boundHdrEngine == HdrEngine.STEADY && proOn && (isoBar.progress > 0 || shutterBar.progress > 0)) {
             showStatus("Set ISO & Shutter to AUTO (or PRO OFF) before shooting HDR.")
             return
         }
         busy = true
         updateShutterVisual()
-        meter.start("HDR")
-        HdrShooter(this, cam, cap, handler, mainExecutor, { showStatus(it) }) { finishPhoto(it) }.start()
+        meter.start(boundHdrEngine.tag)
+        if (boundHdrEngine == HdrEngine.STEADY) {
+            HdrShooter(this, cam, cap, handler, mainExecutor, { showStatus(it) }) { finishPhoto(it) }.start()
+        } else {
+            SinglePhotoShooter(
+                this, cap, boundHdrEngine.tag, boundHdrEngine.label, handler, mainExecutor, { showStatus(it) }
+            ) { finishPhoto(it) }.start()
+        }
     }
 
     private fun shootPortrait() {
@@ -1218,6 +1412,9 @@ class MainActivity : ComponentActivity() {
 
     private fun backCamera(): CameraCharacteristics {
         val cm = getSystemService(CameraManager::class.java)
+        boundCameraId()?.let { id ->
+            runCatching { cm.getCameraCharacteristics(id) }.getOrNull()?.let { return it }
+        }
         return cm.cameraIdList
             .map { cm.getCameraCharacteristics(it) }
             .first { it.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }

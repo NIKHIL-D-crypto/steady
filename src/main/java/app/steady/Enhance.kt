@@ -38,7 +38,8 @@ enum class Enhance(
 @OptIn(UnstableApi::class)
 class EnhanceEffect(private val level: Enhance) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
-        if (useHdr) throw VideoFrameProcessingException("Enhancement does not support HDR video yet")
+        // shortcut: HDR videos pass through un-enhanced until Enhance shaders handle PQ/HLG transfer functions.
+        if (useHdr) return HdrPassthroughShader()
         return EnhanceShader(level)
     }
 
@@ -138,6 +139,51 @@ void main() {
   gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
 }
 """
+
+private const val PASSTHROUGH = """
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D uTexSampler;
+varying vec2 vTexCoords;
+void main() {
+  gl_FragColor = texture2D(uTexSampler, vTexCoords);
+}
+"""
+
+@OptIn(UnstableApi::class)
+private class HdrPassthroughShader :
+    BaseGlShaderProgram(/* useHighPrecisionColorComponents= */ true, /* texturePoolCapacity= */ 1) {
+    private val pass = build(PASSTHROUGH).apply {
+        setBufferAttribute(
+            "aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE
+        )
+    }
+
+    override fun configure(inputWidth: Int, inputHeight: Int) = Size(inputWidth, inputHeight)
+
+    override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+        try {
+            pass.use()
+            pass.setSamplerTexIdUniform("uTexSampler", inputTexId, /* texUnitIndex= */ 0)
+            pass.bindAttributesAndUniforms()
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, /* first= */ 0, /* count= */ 4)
+        } catch (e: GlUtil.GlException) {
+            throw VideoFrameProcessingException(e, presentationTimeUs)
+        }
+    }
+
+    override fun release() {
+        super.release()
+        try {
+            pass.delete()
+        } catch (e: GlUtil.GlException) {
+            throw VideoFrameProcessingException(e)
+        }
+    }
+}
 
 @OptIn(UnstableApi::class)
 private fun build(fragment: String): GlProgram = try {
