@@ -168,12 +168,13 @@ class HdrShooter(
                 val h = sources[0].height
                 val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 var last = -1
-                val error = HdrMerge(sources, BitmapSink(bitmap)) { percent ->
+                val merger = HdrMerge(sources, BitmapSink(bitmap)) { percent ->
                     if (percent / 5 != last) {
                         last = percent / 5
                         handler.post { say("Merging… $percent%") }
                     }
-                }.run()
+                }
+                val error = merger.run()
                 sources.forEach { it.close() }
                 if (error != null) {
                     message = "HDR merge failed: $error"
@@ -186,7 +187,7 @@ class HdrShooter(
                     val seconds = (System.currentTimeMillis() - started) / 1000
                     val down = (steps[1] - base) * stepEv
                     val up = (steps.getOrElse(2) { base } - base) * stepEv
-                    message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, ${steps.size} shots (%+.1f / %+.1f EV), merged in $seconds s".format(down, up)
+                    message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, ${steps.size} shots (%+.1f / %+.1f EV), merged in $seconds s\n${merger.timing}".format(down, up)
                     else "Saving the HDR photo failed"
                 }
             } catch (e: OutOfMemoryError) {
@@ -257,12 +258,13 @@ class BurstShooter(
                 val h = sources[0].height
                 val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 var last = -1
-                val error = BurstMerge(sources, BitmapSink(bitmap)) { percent ->
+                val merger = BurstMerge(sources, BitmapSink(bitmap)) { percent ->
                     if (percent / 5 != last) {
                         last = percent / 5
                         handler.post { say("Stacking… $percent%") }
                     }
-                }.run()
+                }
+                val error = merger.run()
                 if (error != null) {
                     bitmap.recycle()
                     message = "Detail stack failed: $error"
@@ -273,7 +275,7 @@ class BurstShooter(
                     val name = "STEADY_DETAIL_$stamp.jpg"
                     val ok = saveToPictures(context, result, name)
                     val seconds = (System.currentTimeMillis() - started) / 1000
-                    message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, $count-frame stack in $seconds s"
+                    message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, $count-frame stack in $seconds s\n${merger.timing}"
                     else "Saving the detail photo failed"
                 }
             } catch (e: OutOfMemoryError) {
@@ -512,12 +514,13 @@ class TeleportShooter(
                 val h = sources[0].height
                 val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 var last = -1
-                val error = SuperResMerge(sources, BitmapSink(bitmap)) { percent ->
+                val merger = SuperResMerge(sources, BitmapSink(bitmap)) { percent ->
                     if (percent / 5 != last) {
                         last = percent / 5
                         handler.post { say("Sharpening… $percent%") }
                     }
-                }.run()
+                }
+                val error = merger.run()
                 if (error != null) {
                     bitmap.recycle()
                     message = "Teleport zoom failed: $error"
@@ -528,7 +531,7 @@ class TeleportShooter(
                     val name = "STEADY_TELEPORT_$stamp.jpg"
                     val ok = saveToPictures(context, result, name)
                     val seconds = (System.currentTimeMillis() - started) / 1000
-                    message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, %.1fx teleport ($count frames) in $seconds s".format(zoom)
+                    message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, %.1fx teleport ($count frames) in $seconds s\n${merger.timing}".format(zoom)
                     else "Saving the teleport photo failed"
                 }
             } catch (e: OutOfMemoryError) {
