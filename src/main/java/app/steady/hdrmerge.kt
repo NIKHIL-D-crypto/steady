@@ -381,80 +381,96 @@ class HdrMerge(
         if (n < 2) return "Need at least two shots"
         if (sources.any { it.width != w || it.height != h }) return "The shots have different sizes"
         val t0 = System.currentTimeMillis()
-        val greys = sources.map { readGrey(it, w, h, strip) }
-        val tGrey = System.currentTimeMillis()
-        progress(15)
-        for (k in 1 until n) {
-            val s = alignGrey(greys[0], greys[k], w, h)
-            shifts[k][0] = s[0]
-            shifts[k][1] = s[1]
-            fields[k] = alignTiles(greys[0], greys[k], w, h, s[0], s[1])
-        }
-        val tAlign = System.currentTimeMillis()
-        progress(25)
-        val low = Array(n) { FloatArray(lw * lh * 3) }
-        buildLow(low)
-        val tLow = System.currentTimeMillis()
-        progress(40)
+        val pool = Executors.newFixedThreadPool(max(2, min(4, Runtime.getRuntime().availableProcessors())))
+        try {
+            val greys = sources.map { src -> pool.submit(Callable { readGrey(src, w, h, strip) }) }.map { it.get() }
+            val tGrey = System.currentTimeMillis()
+            progress(15)
 
-        // Identify darker (-EV) and brighter (+EV) shots relative to shot 0 (0 EV) by average luma.
-        val meanL = FloatArray(n) { k ->
-            var sum = 0.0
-            val img = low[k]
-            for (i in 0 until lw * lh) sum += luma(img[i * 3], img[i * 3 + 1], img[i * 3 + 2])
-            (sum / (lw * lh)).toFloat()
-        }
-        var darkIdx = -1
-        var brightIdx = -1
-        for (k in 1 until n) {
-            if (meanL[k] < meanL[0] * 0.85f && (darkIdx < 0 || meanL[k] < meanL[darkIdx])) darkIdx = k
-            if (meanL[k] > meanL[0] * 1.15f && (brightIdx < 0 || meanL[k] > meanL[brightIdx])) brightIdx = k
-        }
+            val alignFutures = (1 until n).map { k ->
+                pool.submit(Callable {
+                    val s = alignGrey(greys[0], greys[k], w, h)
+                    Triple(k, s, alignTiles(greys[0], greys[k], w, h, s[0], s[1]))
+                })
+            }
+            for (f in alignFutures) {
+                val (k, s, field) = f.get()
+                shifts[k][0] = s[0]
+                shifts[k][1] = s[1]
+                fields[k] = field
+            }
+            val tAlign = System.currentTimeMillis()
+            progress(25)
 
-        val (wDark, wBright) = buildBlendMasks(low[0], darkIdx >= 0, brightIdx >= 0)
-        val tBlur = System.currentTimeMillis()
-        progress(50)
-        fuse(darkIdx, brightIdx, wDark, wBright)
-        val tFuse = System.currentTimeMillis()
-        timing = "Profile(native=${NativeCore.available}): grey=${tGrey - t0}ms align=${tAlign - tGrey}ms low=${tLow - tAlign}ms blur=${tBlur - tLow}ms fuse=${tFuse - tBlur}ms"
-        progress(100)
-        return null
+            val low = Array(n) { FloatArray(lw * lh * 3) }
+            buildLow(low, pool)
+            val tLow = System.currentTimeMillis()
+            progress(40)
+
+            // Identify darker (-EV) and brighter (+EV) shots relative to shot 0 (0 EV) by average luma.
+            val meanL = FloatArray(n) { k ->
+                var sum = 0.0
+                val img = low[k]
+                for (i in 0 until lw * lh) sum += luma(img[i * 3], img[i * 3 + 1], img[i * 3 + 2])
+                (sum / (lw * lh)).toFloat()
+            }
+            var darkIdx = -1
+            var brightIdx = -1
+            for (k in 1 until n) {
+                if (meanL[k] < meanL[0] * 0.85f && (darkIdx < 0 || meanL[k] < meanL[darkIdx])) darkIdx = k
+                if (meanL[k] > meanL[0] * 1.15f && (brightIdx < 0 || meanL[k] > meanL[brightIdx])) brightIdx = k
+            }
+
+            val (wDark, wBright) = buildBlendMasks(low[0], darkIdx >= 0, brightIdx >= 0)
+            val tBlur = System.currentTimeMillis()
+            progress(50)
+            fuse(darkIdx, brightIdx, wDark, wBright, pool)
+            val tFuse = System.currentTimeMillis()
+            timing = "Profile(native=${NativeCore.available}): grey=${tGrey - t0}ms align=${tAlign - tGrey}ms low=${tLow - tAlign}ms blur=${tBlur - tLow}ms fuse=${tFuse - tBlur}ms"
+            progress(100)
+            return null
+        } finally {
+            pool.shutdown()
+        }
     }
 
     private fun aligned(k: Int, y0: Int, y1: Int): IntArray =
         alignedStripTiled(sources[k], fields[k], w, h, y0, y1)
 
-    // Each shot (lined up) at 1/8 size: the average colour of every 8x8 block.
-    private fun buildLow(low: Array<FloatArray>) {
-        var y = 0
-        while (y < h) {
-            val y1 = min(h, y + strip)
-            for (k in 0 until n) {
-                val px = aligned(k, y, y1)
+    // Each shot (lined up) at 1/8 size: one worker per shot keeps each BitmapRegionDecoder single-threaded.
+    private fun buildLow(low: Array<FloatArray>, pool: java.util.concurrent.ExecutorService) {
+        val jobs = (0 until n).map { k ->
+            pool.submit(Callable {
                 val acc = low[k]
-                if (!NativeCore.accumulateLow(px, w, y, y1, block, lw, acc)) {
-                    for (yy in y until y1) {
-                        val rowBase = (yy / block) * lw
-                        val o = (yy - y) * w
-                        for (x in 0 until w) {
-                            val c = px[o + x]
-                            val i = (rowBase + x / block) * 3
-                            acc[i] += ((c shr 16) and 255) / 255f
-                            acc[i + 1] += ((c shr 8) and 255) / 255f
-                            acc[i + 2] += (c and 255) / 255f
+                var y = 0
+                while (y < h) {
+                    val y1 = min(h, y + strip)
+                    val px = aligned(k, y, y1)
+                    if (!NativeCore.accumulateLow(px, w, y, y1, block, lw, acc)) {
+                        for (yy in y until y1) {
+                            val rowBase = (yy / block) * lw
+                            val o = (yy - y) * w
+                            for (x in 0 until w) {
+                                val c = px[o + x]
+                                val i = (rowBase + x / block) * 3
+                                acc[i] += ((c shr 16) and 255) / 255f
+                                acc[i + 1] += ((c shr 8) and 255) / 255f
+                                acc[i + 2] += (c and 255) / 255f
+                            }
                         }
                     }
+                    y = y1
                 }
-            }
-            y = y1
+                for (by in 0 until lh) for (bx in 0 until lw) {
+                    val count = (min(block, w - bx * block) * min(block, h - by * block)).toFloat()
+                    val i = (by * lw + bx) * 3
+                    acc[i] /= count
+                    acc[i + 1] /= count
+                    acc[i + 2] /= count
+                }
+            })
         }
-        for (k in 0 until n) for (by in 0 until lh) for (bx in 0 until lw) {
-            val count = (min(block, w - bx * block) * min(block, h - by * block)).toFloat()
-            val i = (by * lw + bx) * 3
-            low[k][i] /= count
-            low[k][i + 1] /= count
-            low[k][i + 2] /= count
-        }
+        for (f in jobs) f.get()
     }
 
     private fun luma(r: Float, g: Float, b: Float) = 0.2126f * r + 0.7152f * g + 0.0722f * b
@@ -505,7 +521,10 @@ class HdrMerge(
         for (k in a.indices) System.arraycopy(out[k], 0, a[k], 0, bw * bh)
     }
 
-    private fun fuse(darkIdx: Int, brightIdx: Int, wDark: FloatArray, wBright: FloatArray) {
+    private fun fuse(
+        darkIdx: Int, brightIdx: Int, wDark: FloatArray, wBright: FloatArray,
+        pool: java.util.concurrent.ExecutorService,
+    ) {
         val xi = IntArray(w)
         val xi1 = IntArray(w)
         val xt = FloatArray(w)
@@ -516,28 +535,23 @@ class HdrMerge(
             xt[x] = f - xi[x]
         }
         val darkLift = FloatArray(256) { v -> (v / 255f).pow(0.68f) }
-        val pool = Executors.newFixedThreadPool(max(2, min(4, Runtime.getRuntime().availableProcessors())))
-        try {
-            val jobs = ArrayList<Callable<Unit>>()
-            var y = 0
-            var done = 0
-            val total = ceil(h / strip.toDouble()).toInt()
-            while (y < h) {
-                val y0 = y
-                val y1 = min(h, y + strip)
-                jobs.add(Callable {
-                    fuseStrip(y0, y1, darkIdx, brightIdx, wDark, wBright, darkLift, xi, xi1, xt)
-                    synchronized(this) {
-                        done++
-                        progress(50 + 50 * done / total)
-                    }
-                })
-                y = y1
-            }
-            for (f in pool.invokeAll(jobs)) f.get()
-        } finally {
-            pool.shutdown()
+        val jobs = ArrayList<Callable<Unit>>()
+        var y = 0
+        var done = 0
+        val total = ceil(h / strip.toDouble()).toInt()
+        while (y < h) {
+            val y0 = y
+            val y1 = min(h, y + strip)
+            jobs.add(Callable {
+                fuseStrip(y0, y1, darkIdx, brightIdx, wDark, wBright, darkLift, xi, xi1, xt)
+                synchronized(this) {
+                    done++
+                    progress(50 + 50 * done / total)
+                }
+            })
+            y = y1
         }
+        for (f in pool.invokeAll(jobs)) f.get()
     }
 
     private fun fuseStrip(
@@ -642,41 +656,47 @@ class BurstMerge(
         if (n < 2) return "Need at least two shots"
         if (sources.any { it.width != w || it.height != h }) return "The shots have different sizes"
         val t0 = System.currentTimeMillis()
-        val allGreys = sources.map { readGrey(it, w, h, strip) }
-        val tGrey = System.currentTimeMillis()
-        progress(15)
-
-        val scores = DoubleArray(n) { k -> centerSharpness(allGreys[k], w, h) }
-        val order = (0 until n).sortedByDescending { scores[it] }
-        val bestScore = scores[order[0]]
-        val kept = order.filterIndexed { rank, idx -> rank < 2 || scores[idx] >= bestScore * 0.72 }
-        val keptSources = kept.map { sources[it] }
-        val keptGreys = kept.map { allGreys[it] }
-        val m = keptSources.size
-        val keptFields = Array(m) { zeroField() }
-
-        for (k in 1 until m) {
-            val s = alignGrey(keptGreys[0], keptGreys[k], w, h)
-            shifts[kept[k]][0] = s[0]
-            shifts[kept[k]][1] = s[1]
-            keptFields[k] = alignTiles(keptGreys[0], keptGreys[k], w, h, s[0], s[1])
-        }
-        val tAlign = System.currentTimeMillis()
-        progress(40)
-
-        val weights = FloatArray(256) { d ->
-            when {
-                d <= 12 -> 1f
-                d <= 56 -> {
-                    val t = (d - 12f) / 22f
-                    exp(-t * t)
-                }
-                else -> 0f
-            }
-        }
-
         val pool = Executors.newFixedThreadPool(max(2, min(4, Runtime.getRuntime().availableProcessors())))
         try {
+            val allGreys = sources.map { src -> pool.submit(Callable { readGrey(src, w, h, strip) }) }.map { it.get() }
+            val tGrey = System.currentTimeMillis()
+            progress(15)
+
+            val scores = DoubleArray(n) { k -> centerSharpness(allGreys[k], w, h) }
+            val order = (0 until n).sortedByDescending { scores[it] }
+            val bestScore = scores[order[0]]
+            val kept = order.filterIndexed { rank, idx -> rank < 2 || scores[idx] >= bestScore * 0.72 }
+            val keptSources = kept.map { sources[it] }
+            val keptGreys = kept.map { allGreys[it] }
+            val m = keptSources.size
+            val keptFields = Array(m) { zeroField() }
+
+            val alignFutures = (1 until m).map { k ->
+                pool.submit(Callable {
+                    val s = alignGrey(keptGreys[0], keptGreys[k], w, h)
+                    Triple(k, s, alignTiles(keptGreys[0], keptGreys[k], w, h, s[0], s[1]))
+                })
+            }
+            for (f in alignFutures) {
+                val (k, s, field) = f.get()
+                shifts[kept[k]][0] = s[0]
+                shifts[kept[k]][1] = s[1]
+                keptFields[k] = field
+            }
+            val tAlign = System.currentTimeMillis()
+            progress(40)
+
+            val weights = FloatArray(256) { d ->
+                when {
+                    d <= 12 -> 1f
+                    d <= 56 -> {
+                        val t = (d - 12f) / 22f
+                        exp(-t * t)
+                    }
+                    else -> 0f
+                }
+            }
+
             val jobs = ArrayList<Callable<Unit>>()
             var y = 0
             var done = 0
@@ -694,13 +714,13 @@ class BurstMerge(
                 y = y1
             }
             for (f in pool.invokeAll(jobs)) f.get()
+            val tMerge = System.currentTimeMillis()
+            timing = "Profile(native=${NativeCore.available}): grey=${tGrey - t0}ms align=${tAlign - tGrey}ms merge=${tMerge - tAlign}ms"
+            progress(100)
+            return null
         } finally {
             pool.shutdown()
         }
-        val tMerge = System.currentTimeMillis()
-        timing = "Profile(native=${NativeCore.available}): grey=${tGrey - t0}ms align=${tAlign - tGrey}ms merge=${tMerge - tAlign}ms"
-        progress(100)
-        return null
     }
 
     private fun mergeStrip(
