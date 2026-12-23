@@ -325,9 +325,10 @@ class RawShooter(
                         var message: String
                         try {
                             val mb = file.length() / (1024.0 * 1024.0)
+                            val probe = NativeCore.probeDng(file.absolutePath)
                             val name = "STEADY_RAW_$stamp.dng"
                             val ok = saveToPictures(context, file, name, "image/x-adobe-dng")
-                            message = if (ok) "Saved $name to Pictures/Steady\n%.1f MB DNG (open in Lightroom/Snapseed)".format(mb)
+                            message = if (ok) "Saved $name to Pictures/Steady\n%.1f MB DNG (open in Lightroom/Snapseed)\nProfile(dng): $probe".format(mb)
                             else "Saving the RAW file failed"
                         } catch (e: Exception) {
                             message = "RAW save failed: ${e.message}"
@@ -365,12 +366,13 @@ class RawShooter(
                         val (jpgFile, dngFile) = if (isJpegFile(fileA) && !isJpegFile(fileB)) fileA to fileB else fileB to fileA
                         val dngMb = dngFile.length() / (1024.0 * 1024.0)
                         val jpgMb = jpgFile.length() / (1024.0 * 1024.0)
+                        val probe = NativeCore.probeDng(dngFile.absolutePath)
                         val dngName = "STEADY_RAW_$stamp.dng"
                         val jpgName = "STEADY_RAW_$stamp.jpg"
                         val okDng = saveToPictures(context, dngFile, dngName, "image/x-adobe-dng")
                         val okJpg = saveToPictures(context, jpgFile, jpgName, "image/jpeg")
                         message = when {
-                            okDng && okJpg -> "Saved $dngName + $jpgName to Pictures/Steady\n%.1f MB DNG + %.1f MB JPEG".format(dngMb, jpgMb)
+                            okDng && okJpg -> "Saved $dngName + $jpgName to Pictures/Steady\n%.1f MB DNG + %.1f MB JPEG\nProfile(dng): $probe".format(dngMb, jpgMb)
                             okDng -> "Saved $dngName to Pictures/Steady (JPEG copy failed)"
                             okJpg -> "Saved $jpgName to Pictures/Steady (DNG copy failed)"
                             else -> "Saving the RAW+JPEG files failed"
@@ -392,6 +394,91 @@ class RawShooter(
                 finished("RAW+JPEG capture failed: ${exception.message}")
             }
         })
+    }
+}
+
+
+// Step 5A probe: captures a 4-frame RAW DNG burst, inspects TIFF/SubIFD tags natively via C++,
+// verifies identical uncompressed 16-bit Bayer strip layouts, and round-trip saves frame 0 before Step 5B stacking.
+class RawStackShooter(
+    private val context: Context,
+    private val capture: ImageCapture,
+    private val handler: Handler,
+    private val mainExecutor: Executor,
+    private val say: (String) -> Unit,
+    private val finished: (String) -> Unit,
+) {
+    private val count = 4
+    private val files = ArrayList<File>()
+    private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    private var captureStartMs = 0L
+
+    fun start() {
+        say("Steadying…")
+        waitUntilSteady(context, handler) {
+            captureStartMs = System.currentTimeMillis()
+            shoot(0)
+        }
+    }
+
+    private fun shoot(i: Int) {
+        if (i == count) {
+            probeAndSave(System.currentTimeMillis() - captureStartMs)
+            return
+        }
+        say("Hold still… RAW ${i + 1} of $count")
+        val file = File(context.cacheDir, "rawstack_${stamp}_$i.dng")
+        files.add(file)
+        val options = ImageCapture.OutputFileOptions.Builder(file).build()
+        capture.takePicture(options, mainExecutor, object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(output: ImageCapture.OutputFileResults) = shoot(i + 1)
+
+            override fun onError(exception: ImageCaptureException) {
+                cleanUp()
+                finished("RAW stack shot ${i + 1} failed: ${exception.message}")
+            }
+        })
+    }
+
+    private fun cleanUp() {
+        for (f in files) f.delete()
+    }
+
+    private fun probeAndSave(captureMs: Long) {
+        say("Probing $count DNGs…")
+        Thread {
+            var message: String
+            val outFile = File(context.cacheDir, "rawstack_${stamp}_out.dng")
+            try {
+                val t0 = System.currentTimeMillis()
+                val probes = files.map { NativeCore.probeDng(it.absolutePath) }
+                val probeMs = System.currentTimeMillis() - t0
+                val distinct = probes.distinct()
+                val allMatch = distinct.size == 1
+                val stackable = allMatch && probes[0].contains("stackable=yes")
+                val mbEach = files[0].length() / (1024.0 * 1024.0)
+
+                // Round-trip copy verifies cache write + MediaStore DNG export before Step 5B modifies pixel strips.
+                files[0].inputStream().use { inp ->
+                    FileOutputStream(outFile).use { out -> inp.copyTo(out) }
+                }
+                val name = "STEADY_RAWSTACK_$stamp.dng"
+                val ok = saveToPictures(context, outFile, name, "image/x-adobe-dng")
+                val diffTag = if (allMatch) "" else " | diff=${distinct.size}"
+                message = if (ok) {
+                    "Saved $name to Pictures/Steady\n$count RAW frames (%.1f MB each), Step 5A probe: stackable=${if (stackable) "yes" else "no"}\nProfile(dng): cap=${captureMs}ms probe=${probeMs}ms | ${probes[0]}$diffTag"
+                        .format(mbEach)
+                } else {
+                    "Saving the RAW stack DNG failed"
+                }
+            } catch (e: Exception) {
+                message = "RAW stack probe failed: ${e.message}"
+            } finally {
+                cleanUp()
+                outFile.delete()
+            }
+            handler.post { finished(message) }
+        }.start()
     }
 }
 

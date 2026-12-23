@@ -86,6 +86,12 @@ private enum class HdrEngine(val label: String, val tag: String) {
     OEM_NIGHT("OEM NIGHT", "NIGHT"),
 }
 
+private enum class RawMode(val label: String, val tag: String) {
+    SINGLE("RAW", "RAW"),
+    PLUS_JPEG("RAW+JPG", "RAW+JPG"),
+    STACK("RAW STACK", "RAWSTACK"),
+}
+
 class MainActivity : ComponentActivity() {
     // Palette: dark glass camera chrome with warm amber accents and crimson video shutter.
     private val colAmber = Color.parseColor("#FFB300")
@@ -151,8 +157,8 @@ class MainActivity : ComponentActivity() {
     private var ultraHdrSupported = false
     private var rawSupported = false
     private var rawJpegSupported = false
-    private var rawPlusJpeg = true
-    private var rawBoundWithJpeg = false
+    private var rawMode = RawMode.PLUS_JPEG
+    private var boundRawMode = RawMode.SINGLE
     private var hdrEngine = HdrEngine.STEADY
     private var boundHdrEngine = HdrEngine.STEADY
     private var metrics = ""
@@ -430,7 +436,13 @@ class MainActivity : ComponentActivity() {
         teleportZoom = prefs.getInt("teleport_zoom", 20).coerceIn(15, 60)
         enhance = Enhance.entries.getOrElse(prefs.getInt("enhance", 1)) { Enhance.LIGHT }
         look = Look.entries.getOrElse(prefs.getInt("look", 0)) { Look.NONE }
-        rawPlusJpeg = prefs.getBoolean("raw_plus_jpeg", true)
+        rawMode = if (prefs.contains("raw_mode")) {
+            RawMode.entries.getOrElse(prefs.getInt("raw_mode", 0)) { RawMode.SINGLE }
+        } else if (prefs.getBoolean("raw_plus_jpeg", true)) {
+            RawMode.PLUS_JPEG
+        } else {
+            RawMode.SINGLE
+        }
         preferSteadyStab = prefs.getBoolean("prefer_steady_stab", false)
         hdrEngine = HdrEngine.entries.getOrElse(prefs.getInt("hdr_engine", 0)) { HdrEngine.STEADY }
 
@@ -537,9 +549,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 Shot.RAW -> {
-                    if (rawSupported && rawJpegSupported) {
-                        rawPlusJpeg = !rawPlusJpeg
-                        prefs.edit().putBoolean("raw_plus_jpeg", rawPlusJpeg).apply()
+                    val opts = availableRawModes()
+                    if (opts.size > 1) {
+                        val cur = opts.indexOf(boundRawMode).coerceAtLeast(0)
+                        rawMode = opts[(cur + 1) % opts.size]
+                        prefs.edit().putInt("raw_mode", rawMode.ordinal).apply()
                         rebind(keepStatus = false)
                     }
                 }
@@ -1011,6 +1025,21 @@ class MainActivity : ComponentActivity() {
         return if (hdrEngine in opts) hdrEngine else HdrEngine.STEADY
     }
 
+    private fun availableRawModes(): List<RawMode> = buildList {
+        if (rawSupported) add(RawMode.SINGLE)
+        if (rawJpegSupported) add(RawMode.PLUS_JPEG)
+        if (rawSupported) add(RawMode.STACK)
+    }
+
+    private fun activeRawMode(): RawMode {
+        val opts = availableRawModes()
+        return when {
+            opts.isEmpty() -> RawMode.SINGLE
+            rawMode in opts -> rawMode
+            else -> opts.first()
+        }
+    }
+
     private fun showLeftAction() {
         when (shot) {
             Shot.VIDEO -> {
@@ -1060,12 +1089,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
             Shot.RAW -> {
-                if (rawSupported && rawJpegSupported) {
+                val opts = availableRawModes()
+                if (opts.size > 1) {
                     leftAction.visibility = View.VISIBLE
                     leftAction.isEnabled = true
                     leftAction.alpha = 1f
-                    leftAction.text = if (rawBoundWithJpeg) "RAW+JPG" else "RAW"
-                    stylePill(leftAction, rawBoundWithJpeg, colAmber)
+                    leftAction.text = boundRawMode.label
+                    stylePill(leftAction, boundRawMode != RawMode.SINGLE, colAmber)
                 } else {
                     leftAction.visibility = View.INVISIBLE
                     leftAction.isEnabled = false
@@ -1284,19 +1314,19 @@ class MainActivity : ComponentActivity() {
         ultraHdrSupported = ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR in formats
 
         var activeEngine = if (shot == Shot.HDR) activeHdrEngine() else HdrEngine.STEADY
-        var useRawJpeg = false
+        var activeRaw = if (shot == Shot.RAW) activeRawMode() else RawMode.SINGLE
         var capture: ImageCapture? = when (shot) {
             Shot.RAW -> when {
-                rawJpegSupported && rawPlusJpeg -> {
-                    useRawJpeg = true
+                activeRaw == RawMode.PLUS_JPEG && rawJpegSupported -> ImageCapture.Builder()
+                    .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
+                    .setJpegQuality(97)
+                    .build()
+                rawSupported -> {
+                    if (activeRaw == RawMode.PLUS_JPEG) activeRaw = RawMode.SINGLE
                     ImageCapture.Builder()
-                        .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
-                        .setJpegQuality(97)
+                        .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW)
                         .build()
                 }
-                rawSupported -> ImageCapture.Builder()
-                    .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW)
-                    .build()
                 else -> null
             }
             Shot.HDR -> buildStandardPhotoCapture(
@@ -1350,8 +1380,8 @@ class MainActivity : ComponentActivity() {
                                 capture = buildStandardPhotoCapture(fastBurst = false, directSingleShot = false)
                                 provider.bindToLifecycle(this, selector, preview, capture)
                             }
-                            shot == Shot.RAW && useRawJpeg && rawSupported -> {
-                                useRawJpeg = false
+                            shot == Shot.RAW && activeRaw == RawMode.PLUS_JPEG && rawSupported -> {
+                                activeRaw = RawMode.SINGLE
                                 capture = ImageCapture.Builder().setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW).build()
                                 provider.bindToLifecycle(this, selector, preview, capture)
                             }
@@ -1368,7 +1398,7 @@ class MainActivity : ComponentActivity() {
         }
         processor = null
         photo = capture
-        rawBoundWithJpeg = useRawJpeg
+        boundRawMode = activeRaw
         boundHdrEngine = activeEngine
         syncLight()
         syncProLimits()
@@ -1376,7 +1406,11 @@ class MainActivity : ComponentActivity() {
             Shot.PORTRAIT -> "Photo mode: PORTRAIT (subject bokeh blur)"
             Shot.DETAIL -> "Photo mode: DETAIL (4-frame low-noise burst stack)"
             Shot.TELEPORT -> "Photo mode: TELEPORT (4-frame fast telephoto stack)"
-            Shot.RAW -> if (rawBoundWithJpeg) "Photo mode: RAW+JPEG (DNG + preview JPEG)" else "Photo mode: RAW (unprocessed DNG)"
+            Shot.RAW -> when (boundRawMode) {
+                RawMode.PLUS_JPEG -> "Photo mode: RAW+JPEG (DNG + preview JPEG)"
+                RawMode.STACK -> "Photo mode: RAW STACK (4-frame DNG probe, Step 5A)"
+                RawMode.SINGLE -> "Photo mode: RAW (unprocessed DNG)"
+            }
             else -> when (boundHdrEngine) {
                 HdrEngine.ULTRA_HDR -> "Photo mode: ULTRA HDR (native JPEG_R gain map)"
                 HdrEngine.OEM_HDR -> "Photo mode: OEM HDR (CameraX Extension)"
@@ -1439,8 +1473,15 @@ class MainActivity : ComponentActivity() {
         if (busy) return
         busy = true
         updateShutterVisual()
-        meter.start(if (rawBoundWithJpeg) "RAW+JPG" else "RAW")
-        RawShooter(this, cap, handler, mainExecutor, { showStatus(it) }, { finishPhoto(it) }, rawBoundWithJpeg).start()
+        meter.start(boundRawMode.tag)
+        if (boundRawMode == RawMode.STACK) {
+            RawStackShooter(this, cap, handler, mainExecutor, { showStatus(it) }) { finishPhoto(it) }.start()
+        } else {
+            RawShooter(
+                this, cap, handler, mainExecutor, { showStatus(it) }, { finishPhoto(it) },
+                boundRawMode == RawMode.PLUS_JPEG
+            ).start()
+        }
     }
 
     private fun shootHdr() {
