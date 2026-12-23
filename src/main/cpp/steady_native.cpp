@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -796,6 +797,418 @@ void superResStripImpl(
     }
 }
 
+
+struct DngInfo {
+    bool littleEndian = true;
+    int32_t width = 0;
+    int32_t height = 0;
+    int32_t bitsPerSample = 0;
+    int32_t samplesPerPixel = 1;
+    int32_t compression = 0;
+    int32_t photometric = 0;
+    int32_t rowsPerStrip = 0;
+    int32_t tileWidth = 0;
+    int32_t tileLength = 0;
+    int32_t cfaRepeatW = 0;
+    int32_t cfaRepeatH = 0;
+    uint8_t cfaPattern[4] = {255, 255, 255, 255};
+    bool hasCfaPattern = false;
+    float blackLevel = -1.0f;
+    int32_t whiteLevel = -1;
+    bool hasLinearizationTable = false;
+    int64_t fileSize = 0;
+    std::vector<uint32_t> stripOffsets;
+    std::vector<uint32_t> stripByteCounts;
+    std::vector<uint32_t> tileOffsets;
+    std::vector<uint32_t> tileByteCounts;
+    bool stripsValid = false;
+    bool stripsContiguous = false;
+    bool tilesValid = false;
+    bool stackable = false;
+};
+
+inline uint16_t readU16(const uint8_t* p, bool le) {
+    return le ? static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8))
+              : static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+inline uint32_t readU32(const uint8_t* p, bool le) {
+    return le ? (static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                 (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24))
+              : ((static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+                 (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]));
+}
+
+inline size_t tiffTypeSize(uint16_t type) {
+    switch (type) {
+        case 1: case 2: case 6: case 7: return 1;
+        case 3: case 8: return 2;
+        case 4: case 9: case 11: case 13: return 4;
+        case 5: case 10: case 12: return 8;
+        default: return 0;
+    }
+}
+
+bool readFileAt(FILE* fp, int64_t fileSize, uint64_t offset, void* dst, size_t len) {
+    if (len == 0) return true;
+    if (offset > static_cast<uint64_t>(fileSize) || len > static_cast<uint64_t>(fileSize) - offset) {
+        return false;
+    }
+    if (std::fseek(fp, static_cast<long>(offset), SEEK_SET) != 0) return false;
+    return std::fread(dst, 1, len, fp) == len;
+}
+
+bool readTagRawBytes(
+    FILE* fp,
+    int64_t fileSize,
+    bool le,
+    uint16_t type,
+    uint32_t count,
+    const uint8_t inlineBytes[4],
+    std::vector<uint8_t>& out,
+    uint32_t maxCount = 65536
+) {
+    const size_t elemSz = tiffTypeSize(type);
+    if (elemSz == 0 || count == 0 || count > maxCount) return false;
+    const uint64_t total = static_cast<uint64_t>(count) * elemSz;
+    if (total > 4 * 1024 * 1024ULL) return false;
+    out.resize(static_cast<size_t>(total));
+    if (total <= 4) {
+        std::memcpy(out.data(), inlineBytes, static_cast<size_t>(total));
+        return true;
+    }
+    const uint32_t off = readU32(inlineBytes, le);
+    return readFileAt(fp, fileSize, off, out.data(), static_cast<size_t>(total));
+}
+
+bool readTagU32List(
+    FILE* fp,
+    int64_t fileSize,
+    bool le,
+    uint16_t type,
+    uint32_t count,
+    const uint8_t inlineBytes[4],
+    std::vector<uint32_t>& out,
+    uint32_t maxCount = 65536
+) {
+    if (type != 1 && type != 3 && type != 4 && type != 13) return false;
+    std::vector<uint8_t> raw;
+    if (!readTagRawBytes(fp, fileSize, le, type, count, inlineBytes, raw, maxCount)) return false;
+    out.resize(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (type == 1) out[i] = raw[i];
+        else if (type == 3) out[i] = readU16(raw.data() + static_cast<size_t>(i) * 2, le);
+        else out[i] = readU32(raw.data() + static_cast<size_t>(i) * 4, le);
+    }
+    return true;
+}
+
+bool parseDngFile(const char* path, DngInfo& best, std::string& err) {
+    if (path == nullptr || path[0] == '\0') {
+        err = "empty path";
+        return false;
+    }
+    FILE* fp = std::fopen(path, "rb");
+    if (fp == nullptr) {
+        err = "open failed";
+        return false;
+    }
+    struct FileCloser {
+        FILE* f;
+        ~FileCloser() { if (f != nullptr) std::fclose(f); }
+    } closer{fp};
+
+    if (std::fseek(fp, 0, SEEK_END) != 0) {
+        err = "seek failed";
+        return false;
+    }
+    const long sz = std::ftell(fp);
+    if (sz < 8) {
+        err = "file too small";
+        return false;
+    }
+    const int64_t fileSize = static_cast<int64_t>(sz);
+
+    uint8_t hdr[8];
+    if (!readFileAt(fp, fileSize, 0, hdr, 8)) {
+        err = "header read failed";
+        return false;
+    }
+    bool le = true;
+    if (hdr[0] == 'I' && hdr[1] == 'I') le = true;
+    else if (hdr[0] == 'M' && hdr[1] == 'M') le = false;
+    else {
+        err = "bad TIFF endian";
+        return false;
+    }
+    if (readU16(hdr + 2, le) != 42) {
+        err = "bad TIFF magic";
+        return false;
+    }
+
+    std::vector<uint32_t> queue;
+    std::vector<uint32_t> visited;
+    const uint32_t ifd0 = readU32(hdr + 4, le);
+    if (ifd0 != 0) queue.push_back(ifd0);
+
+    bool foundAny = false;
+    while (!queue.empty() && visited.size() < 32) {
+        const uint32_t off = queue.back();
+        queue.pop_back();
+        if (off == 0 || std::find(visited.begin(), visited.end(), off) != visited.end()) continue;
+        visited.push_back(off);
+
+        uint8_t cntBuf[2];
+        if (!readFileAt(fp, fileSize, off, cntBuf, 2)) continue;
+        const uint16_t numEntries = readU16(cntBuf, le);
+        if (numEntries == 0 || numEntries > 4096) continue;
+
+        const size_t tableBytes = static_cast<size_t>(numEntries) * 12 + 4;
+        std::vector<uint8_t> table(tableBytes);
+        if (!readFileAt(fp, fileSize, static_cast<uint64_t>(off) + 2, table.data(), tableBytes)) continue;
+
+        DngInfo cur;
+        cur.littleEndian = le;
+        cur.fileSize = fileSize;
+
+        for (uint16_t e = 0; e < numEntries; ++e) {
+            const uint8_t* ent = table.data() + static_cast<size_t>(e) * 12;
+            const uint16_t tag = readU16(ent, le);
+            const uint16_t type = readU16(ent + 2, le);
+            const uint32_t count = readU32(ent + 4, le);
+            const uint8_t* inlineBytes = ent + 8;
+
+            std::vector<uint32_t> vals;
+            switch (tag) {
+                case 256:  // ImageWidth
+                    if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 4) && !vals.empty())
+                        cur.width = static_cast<int32_t>(vals[0]);
+                    break;
+                case 257:  // ImageLength
+                    if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 4) && !vals.empty())
+                        cur.height = static_cast<int32_t>(vals[0]);
+                    break;
+                case 258:  // BitsPerSample
+                    if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 8) && !vals.empty())
+                        cur.bitsPerSample = static_cast<int32_t>(vals[0]);
+                    break;
+                case 259:  // Compression
+                    if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 4) && !vals.empty())
+                        cur.compression = static_cast<int32_t>(vals[0]);
+                    break;
+                case 262:  // PhotometricInterpretation
+                    if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 4) && !vals.empty())
+                        cur.photometric = static_cast<int32_t>(vals[0]);
+                    break;
+                case 273:  // StripOffsets
+                    readTagU32List(fp, fileSize, le, type, count, inlineBytes, cur.stripOffsets);
+                    break;
+                case 277:  // SamplesPerPixel
+                    if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 4) && !vals.empty())
+                        cur.samplesPerPixel = static_cast<int32_t>(vals[0]);
+                    break;
+                case 278:  // RowsPerStrip
+                    if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 4) && !vals.empty())
+                        cur.rowsPerStrip = static_cast<int32_t>(vals[0]);
+                    break;
+                case 279:  // StripByteCounts
+                    readTagU32List(fp, fileSize, le, type, count, inlineBytes, cur.stripByteCounts);
+                    break;
+                case 322:  // TileWidth
+                    if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 4) && !vals.empty())
+                        cur.tileWidth = static_cast<int32_t>(vals[0]);
+                    break;
+                case 323:  // TileLength
+                    if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 4) && !vals.empty())
+                        cur.tileLength = static_cast<int32_t>(vals[0]);
+                    break;
+                case 324:  // TileOffsets
+                    readTagU32List(fp, fileSize, le, type, count, inlineBytes, cur.tileOffsets);
+                    break;
+                case 325:  // TileByteCounts
+                    readTagU32List(fp, fileSize, le, type, count, inlineBytes, cur.tileByteCounts);
+                    break;
+                case 330:  // SubIFDs
+                    if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 16)) {
+                        for (uint32_t subOff : vals) {
+                            if (subOff != 0) queue.push_back(subOff);
+                        }
+                    }
+                    break;
+                case 33421:  // CFARepeatPatternDim
+                    if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 4) && vals.size() >= 2) {
+                        cur.cfaRepeatH = static_cast<int32_t>(vals[0]);
+                        cur.cfaRepeatW = static_cast<int32_t>(vals[1]);
+                    }
+                    break;
+                case 33422: {  // CFAPattern
+                    std::vector<uint8_t> raw;
+                    if (readTagRawBytes(fp, fileSize, le, type, count, inlineBytes, raw, 16) && raw.size() >= 4) {
+                        for (int k = 0; k < 4; ++k) cur.cfaPattern[k] = raw[k];
+                        cur.hasCfaPattern = true;
+                    }
+                    break;
+                }
+                case 50712:  // LinearizationTable
+                    if (count > 0) cur.hasLinearizationTable = true;
+                    break;
+                case 50714: {  // BlackLevel
+                    if (type == 5) {
+                        std::vector<uint8_t> raw;
+                        if (readTagRawBytes(fp, fileSize, le, type, count, inlineBytes, raw, 16) && count > 0) {
+                            double sum = 0.0;
+                            int valid = 0;
+                            for (uint32_t k = 0; k < count; ++k) {
+                                const uint32_t num = readU32(raw.data() + static_cast<size_t>(k) * 8, le);
+                                const uint32_t den = readU32(raw.data() + static_cast<size_t>(k) * 8 + 4, le);
+                                if (den != 0) {
+                                    sum += static_cast<double>(num) / static_cast<double>(den);
+                                    valid++;
+                                }
+                            }
+                            if (valid > 0) cur.blackLevel = static_cast<float>(sum / valid);
+                        }
+                    } else if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 16) && !vals.empty()) {
+                        double sum = 0.0;
+                        for (uint32_t v : vals) sum += static_cast<double>(v);
+                        cur.blackLevel = static_cast<float>(sum / static_cast<double>(vals.size()));
+                    }
+                    break;
+                }
+                case 50717:  // WhiteLevel
+                    if (readTagU32List(fp, fileSize, le, type, count, inlineBytes, vals, 8) && !vals.empty())
+                        cur.whiteLevel = static_cast<int32_t>(vals[0]);
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        const uint32_t nextIfd = readU32(table.data() + static_cast<size_t>(numEntries) * 12, le);
+        if (nextIfd != 0) queue.push_back(nextIfd);
+
+        if (cur.width > 0 && cur.height > 0) {
+            if (cur.rowsPerStrip <= 0) cur.rowsPerStrip = cur.height;
+            const bool curIsCfa = (cur.photometric == 32803);
+            const bool bestIsCfa = (best.photometric == 32803);
+            const int64_t curPx = static_cast<int64_t>(cur.width) * cur.height;
+            const int64_t bestPx = static_cast<int64_t>(best.width) * best.height;
+            if (!foundAny || (curIsCfa && !bestIsCfa) || (curIsCfa == bestIsCfa && curPx > bestPx)) {
+                best = std::move(cur);
+                foundAny = true;
+            }
+        }
+    }
+
+    if (!foundAny) {
+        err = "no image IFD found";
+        return false;
+    }
+
+    const uint64_t expectedBytes =
+        static_cast<uint64_t>(best.width) * static_cast<uint64_t>(best.height) *
+        static_cast<uint64_t>(std::max(1, best.bitsPerSample / 8)) *
+        static_cast<uint64_t>(std::max(1, best.samplesPerPixel));
+
+    if (!best.stripOffsets.empty() && best.stripOffsets.size() == best.stripByteCounts.size()) {
+        uint64_t sumBytes = 0;
+        bool inBounds = true;
+        bool contig = true;
+        for (size_t i = 0; i < best.stripOffsets.size(); ++i) {
+            const uint64_t sOff = best.stripOffsets[i];
+            const uint64_t sCnt = best.stripByteCounts[i];
+            if (sOff > static_cast<uint64_t>(best.fileSize) ||
+                sCnt > static_cast<uint64_t>(best.fileSize) - sOff) {
+                inBounds = false;
+                break;
+            }
+            if (i > 0) {
+                const uint64_t prevEnd =
+                    static_cast<uint64_t>(best.stripOffsets[i - 1]) + best.stripByteCounts[i - 1];
+                if (prevEnd != sOff) contig = false;
+            }
+            sumBytes += sCnt;
+        }
+        best.stripsValid = inBounds && (best.compression != 1 || sumBytes == expectedBytes);
+        best.stripsContiguous = best.stripsValid && contig;
+    }
+
+    if (!best.tileOffsets.empty() && best.tileOffsets.size() == best.tileByteCounts.size()) {
+        bool inBounds = true;
+        for (size_t i = 0; i < best.tileOffsets.size(); ++i) {
+            const uint64_t tOff = best.tileOffsets[i];
+            const uint64_t tCnt = best.tileByteCounts[i];
+            if (tOff > static_cast<uint64_t>(best.fileSize) ||
+                tCnt > static_cast<uint64_t>(best.fileSize) - tOff) {
+                inBounds = false;
+                break;
+            }
+        }
+        best.tilesValid = inBounds && best.tileWidth > 0 && best.tileLength > 0;
+    }
+
+    best.stackable = (best.photometric == 32803) &&
+                     (best.samplesPerPixel == 1) &&
+                     (best.compression == 1) &&
+                     (best.bitsPerSample == 16) &&
+                     !best.hasLinearizationTable &&
+                     best.stripsValid;
+    return true;
+}
+
+std::string formatDngProbe(const DngInfo& d) {
+    char cfaStr[8] = "-";
+    if (d.hasCfaPattern) {
+        for (int i = 0; i < 4; ++i) {
+            cfaStr[i] = (d.cfaPattern[i] == 0) ? 'R'
+                      : (d.cfaPattern[i] == 1) ? 'G'
+                      : (d.cfaPattern[i] == 2) ? 'B' : '?';
+        }
+        cfaStr[4] = '\0';
+    }
+    char layout[48];
+    if (!d.stripOffsets.empty()) {
+        std::snprintf(
+            layout, sizeof(layout), "strips=%zu(%s)",
+            d.stripOffsets.size(),
+            d.stripsContiguous ? "contig" : (d.stripsValid ? "split" : "bad")
+        );
+    } else if (!d.tileOffsets.empty()) {
+        std::snprintf(
+            layout, sizeof(layout), "tiles=%zu(%dx%d%s)",
+            d.tileOffsets.size(), d.tileWidth, d.tileLength,
+            d.tilesValid ? "" : ",bad"
+        );
+    } else {
+        std::snprintf(layout, sizeof(layout), "layout=none");
+    }
+
+    char reason[64] = "";
+    if (!d.stackable) {
+        std::string r;
+        if (d.photometric != 32803) r += "non-cfa,";
+        if (d.compression != 1) r += "comp=" + std::to_string(d.compression) + ",";
+        if (d.bitsPerSample != 16) r += std::to_string(d.bitsPerSample) + "b,";
+        if (d.hasLinearizationTable) r += "lin-lut,";
+        if (!d.stripsValid) r += (!d.tileOffsets.empty() ? "tiled," : "bad-strips,");
+        if (!r.empty()) r.pop_back();
+        std::snprintf(reason, sizeof(reason), "(%s)", r.c_str());
+    }
+
+    char buf[224];
+    std::snprintf(
+        buf, sizeof(buf),
+        "%dx%d %db %s comp=%d cfa=%s %s blk=%.0f wht=%d stackable=%s%s",
+        d.width, d.height, d.bitsPerSample, d.littleEndian ? "LE" : "BE",
+        d.compression, cfaStr, layout,
+        d.blackLevel >= 0.0f ? d.blackLevel : -1.0f,
+        d.whiteLevel,
+        d.stackable ? "yes" : "no",
+        reason
+    );
+    return std::string(buf);
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -1203,4 +1616,27 @@ Java_app_steady_NativeCore_nativeSuperResStrip(
     for (jsize k = m - 1; k >= 0; --k) {
         if (ptrs[k] != nullptr) env->ReleaseIntArrayElements(handles[k], ptrs[k], JNI_ABORT);
     }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_app_steady_NativeCore_nativeProbeDng(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring pathStr
+) {
+    if (pathStr == nullptr) return env->NewStringUTF("err: null path");
+    const char* path = env->GetStringUTFChars(pathStr, nullptr);
+    if (path == nullptr) return env->NewStringUTF("err: utf chars");
+
+    DngInfo info;
+    std::string err;
+    std::string out;
+    if (parseDngFile(path, info, err)) {
+        out = formatDngProbe(info);
+    } else {
+        out = "err: " + err;
+    }
+
+    env->ReleaseStringUTFChars(pathStr, path);
+    return env->NewStringUTF(out.c_str());
 }
