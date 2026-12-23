@@ -6,6 +6,8 @@ plugins {
 android {
     namespace = "app.steady"
     compileSdk = 36
+    // Matches the preinstalled NDK r29 on GitHub Actions (16 KB page-aligned by default).
+    ndkVersion = "29.0.14206865"
     defaultConfig {
         applicationId = "app.steady"
         // shortcut: Android 10+ only (saves videos without a storage permission), upgrade if you must support older phones.
@@ -13,6 +15,15 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1"
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.31.5"
+        }
     }
     // Same key every build, so a new APK installs over the old one. Debug only: never use it for Google Play.
     signingConfigs.getByName("debug").storeFile = file("debug.keystore")
