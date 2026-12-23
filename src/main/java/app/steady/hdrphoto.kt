@@ -613,7 +613,7 @@ internal fun copyExif(from: File, to: File) {
             ExifInterface.TAG_MODEL,
             ExifInterface.TAG_EXPOSURE_TIME,
             ExifInterface.TAG_F_NUMBER,
-            ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+            ExifInterface.TAG_ISO_SPEED_RATINGS,
             ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
             ExifInterface.TAG_FOCAL_LENGTH,
             ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
