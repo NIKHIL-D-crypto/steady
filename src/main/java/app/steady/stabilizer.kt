@@ -245,6 +245,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
     // Set from the UI thread: how much the picture is enlarged, which is the room shake can be cancelled in (1.1 = 10%).
     @Volatile var zoom = 1.1f
     @Volatile var look = Look.NONE
+    @Volatile var enhance = Enhance.OFF
     @Volatile var framesDrawn = 0
     @Volatile private var resetPending = true
     @Volatile private var released = false
@@ -308,6 +309,11 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
     private var mainTex = 0
     private var mainMat = 0
     private var mainLook = 0
+    private var mainEnhOn = -1
+    private var mainStepX = -1
+    private var mainStepY = -1
+    private var mainEnhA = -1
+    private var mainEnhB = -1
     private var greyProgram = 0
     private var greyPos = 0
     private var greyTex = 0
@@ -611,6 +617,22 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         bindQuad(mainPos, mainTex)
         GLES20.glUniformMatrix4fv(mainMat, 1, false, finalMatrix, 0)
         GLES20.glUniform1i(mainLook, look.ordinal)
+        val enh = enhance
+        if (enh == Enhance.OFF) {
+            GLES20.glUniform1i(mainEnhOn, 0)
+        } else {
+            val invW = 1f / max(1, o.width)
+            val invH = 1f / max(1, o.height)
+            val sigma = 0.015f + 0.085f * enh.denoise
+            val inv = 0.5f / (sigma * sigma)
+            val mixStrength = min(1f, enh.denoise * 2f)
+            val coreLevel = enh.core * sigma
+            GLES20.glUniform1i(mainEnhOn, 1)
+            GLES20.glUniform2f(mainStepX, finalMatrix[0] * invW, finalMatrix[1] * invW)
+            GLES20.glUniform2f(mainStepY, finalMatrix[4] * invH, finalMatrix[5] * invH)
+            GLES20.glUniform4f(mainEnhA, enh.sharpen, coreLevel, enh.contrast, enh.saturation)
+            GLES20.glUniform4f(mainEnhB, inv, mixStrength, 0f, 0f)
+        }
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         EGLExt.eglPresentationTimeANDROID(display, o.eglSurface, frameNs)
         EGL14.eglSwapBuffers(display, o.eglSurface)
@@ -625,7 +647,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         if (now - windowStartNs >= 1_000_000_000L) {
             val fps = frames * 1e9 / (now - windowStartNs)
             if (!released) onMetrics(
-                "Steady stage: %.0f fps%s | shake %+.1f,%+.1f | slide %+.1f%%,%+.1f%% | roll %+.2f° | compute=%s"
+                "Steady stage: %.0f fps%s | shake %+.1f,%+.1f | slide %+.1f%%,%+.1f%% | roll %+.2f° | compute=%s | enh=%s"
                     .format(
                         fps,
                         if (enabled && isStill) " [STILL]" else "",
@@ -634,7 +656,8 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
                         fixS * 100,
                         fixT * 100,
                         Math.toDegrees(fixR.toDouble()),
-                        computeStatus
+                        computeStatus,
+                        enhance.label
                     )
             )
             frames = 0
@@ -821,6 +844,11 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         mainTex = GLES20.glGetAttribLocation(mainProgram, "aTex")
         mainMat = GLES20.glGetUniformLocation(mainProgram, "uMat")
         mainLook = GLES20.glGetUniformLocation(mainProgram, "uLook")
+        mainEnhOn = GLES20.glGetUniformLocation(mainProgram, "uEnhOn")
+        mainStepX = GLES20.glGetUniformLocation(mainProgram, "uStepX")
+        mainStepY = GLES20.glGetUniformLocation(mainProgram, "uStepY")
+        mainEnhA = GLES20.glGetUniformLocation(mainProgram, "uEnhA")
+        mainEnhB = GLES20.glGetUniformLocation(mainProgram, "uEnhB")
         greyProgram = link(GREY_VERTEX, GREY_FRAGMENT)
         greyPos = GLES20.glGetAttribLocation(greyProgram, "aPos")
         greyTex = GLES20.glGetAttribLocation(greyProgram, "aTex")
@@ -926,6 +954,11 @@ precision mediump float;
 varying vec2 vTex;
 uniform samplerExternalOES uTexture;
 uniform int uLook;
+uniform int uEnhOn;
+uniform vec2 uStepX;
+uniform vec2 uStepY;
+uniform vec4 uEnhA; // sharpen, coreLevel, contrast, saturation
+uniform vec4 uEnhB; // invTwoSigmaSq, mixStrength, 0, 0
 vec3 curve3(vec3 x, float k) {
     vec3 c = clamp(x, 0.0, 1.0);
     return c + (c * c * (3.0 - 2.0 * c) - c) * k;
@@ -937,6 +970,31 @@ float curve1(float x, float k) {
 void main() {
     vec4 s = texture2D(uTexture, vTex);
     vec3 c = s.rgb;
+    if (uEnhOn != 0) {
+        vec3 bilatSum = c;
+        float bilatW = 1.0;
+        vec3 ringSum = c;
+        for (int j = -1; j <= 1; j++) {
+            for (int i = -1; i <= 1; i++) {
+                if (i != 0 || j != 0) {
+                    vec3 n = texture2D(uTexture, vTex + float(i) * uStepX + float(j) * uStepY).rgb;
+                    ringSum += n;
+                    float d = dot(n - c, vec3(0.2126, 0.7152, 0.0722));
+                    float sp = (i != 0 && j != 0) ? 0.60653 : 0.77880;
+                    float w = sp * exp(-d * d * uEnhB.x);
+                    bilatSum += n * w;
+                    bilatW += w;
+                }
+            }
+        }
+        vec3 base = mix(c, bilatSum / bilatW, uEnhB.y);
+        vec3 detail = base - ringSum * (1.0 / 9.0);
+        detail = sign(detail) * max(abs(detail) - uEnhA.y, 0.0);
+        c = base + clamp(detail, -0.08, 0.08) * uEnhA.x;
+        c = (c - 0.5) * (1.0 + uEnhA.z) + 0.5;
+        float lEnh = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        c = clamp(mix(vec3(lEnh), c, uEnhA.w), 0.0, 1.0);
+    }
     if (uLook != 0) {
         float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
         if (uLook == 1) {

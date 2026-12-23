@@ -473,6 +473,7 @@ class MainActivity : ComponentActivity() {
             prefs.edit().putInt("enhance", enhance.ordinal).apply()
             enhButton.text = "ENH " + enhance.label
             stylePill(enhButton, enhance != Enhance.OFF)
+            processor?.enhance = enhance
         }
         stylePill(enhButton, enhance != Enhance.OFF)
 
@@ -1110,6 +1111,7 @@ class MainActivity : ComponentActivity() {
                     val p = StabilizerProcessor(this) { line -> runOnUiThread { metrics = line; render() } }
                     p.zoom = 1f + cropPct / 100f
                     p.look = look
+                    p.enhance = enhance
                     own = p
                     val effect = object : CameraEffect(
                         CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
