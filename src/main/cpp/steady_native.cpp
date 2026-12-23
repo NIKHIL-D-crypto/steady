@@ -1285,9 +1285,365 @@ inline float32x4_t neonRecip(float32x4_t x) {
 }
 #endif
 
-// Merges a 2-row Bayer pair (even y, odd y+1) across m aligned frames using 2x2 quad-coupled
-// Tukey biweight rejection so all 4 Bayer phases share one motion weight (zero color fringing).
-void mergeBayerRowPair(
+// Solves a 3x3 linear system A*x = b via Cramer's rule for affine tile-field fitting.
+bool solve3x3(const double a[3][3], const double b[3], double x[3]) {
+    const double det =
+        a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
+        a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+        a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if (std::fabs(det) < 1e-6) return false;
+    const double invDet = 1.0 / det;
+    for (int col = 0; col < 3; ++col) {
+        double m[3][3];
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) m[r][c] = (c == col) ? b[r] : a[r][c];
+        }
+        const double d =
+            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+            m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+            m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        x[col] = d * invDet;
+    }
+    return true;
+}
+
+constexpr int kRawTileCols = 4;
+constexpr int kRawTileRows = 3;
+constexpr int kRawTileCount = kRawTileCols * kRawTileRows;
+constexpr int kRawMaxLocalHalf = 16;  // +/-32 full-res Bayer px local delta from global shift
+
+struct RawTileGrid {
+    int dx[kRawTileCount]{};
+    int dy[kRawTileCount]{};
+    int gdx = 0;
+    int gdy = 0;
+    int maxDeltaPx = 0;
+};
+
+inline int quantEven(float v) {
+    return static_cast<int>(std::lround(v * 0.5f)) * 2;
+}
+
+// Bilinearly interpolates (and gently extrapolates at outer borders) a 4x3 tile grid at full-res (x, y),
+// returning strictly even Bayer-locked integer shifts clamped within safe strip-read margins.
+inline void evalEvenTileShift(
+    const RawTileGrid& grid,
+    int w,
+    int h,
+    int x,
+    int y,
+    int& outDx,
+    int& outDy
+) {
+    const float u = (static_cast<float>(x) + 0.5f) * static_cast<float>(kRawTileCols) / static_cast<float>(w) - 0.5f;
+    const float v = (static_cast<float>(y) + 0.5f) * static_cast<float>(kRawTileRows) / static_cast<float>(h) - 0.5f;
+
+    int i0, i1;
+    float tx;
+    if (u <= 0.0f) {
+        i0 = 0; i1 = 1; tx = std::max(-0.5f, u);
+    } else if (u >= static_cast<float>(kRawTileCols - 1)) {
+        i0 = kRawTileCols - 2; i1 = kRawTileCols - 1; tx = std::min(1.5f, u - static_cast<float>(i0));
+    } else {
+        i0 = static_cast<int>(std::floor(u));
+        i1 = i0 + 1;
+        tx = u - static_cast<float>(i0);
+    }
+
+    int j0, j1;
+    float ty;
+    if (v <= 0.0f) {
+        j0 = 0; j1 = 1; ty = std::max(-0.5f, v);
+    } else if (v >= static_cast<float>(kRawTileRows - 1)) {
+        j0 = kRawTileRows - 2; j1 = kRawTileRows - 1; ty = std::min(1.5f, v - static_cast<float>(j0));
+    } else {
+        j0 = static_cast<int>(std::floor(v));
+        j1 = j0 + 1;
+        ty = v - static_cast<float>(j0);
+    }
+
+    const float omtX = 1.0f - tx;
+    const float omtY = 1.0f - ty;
+    const float w00 = omtX * omtY;
+    const float w10 = tx * omtY;
+    const float w01 = omtX * ty;
+    const float w11 = tx * ty;
+
+    const int r0 = j0 * kRawTileCols;
+    const int r1 = j1 * kRawTileCols;
+    const float fdx = grid.dx[r0 + i0] * w00 + grid.dx[r0 + i1] * w10 +
+                      grid.dx[r1 + i0] * w01 + grid.dx[r1 + i1] * w11;
+    const float fdy = grid.dy[r0 + i0] * w00 + grid.dy[r0 + i1] * w10 +
+                      grid.dy[r1 + i0] * w01 + grid.dy[r1 + i1] * w11;
+
+    constexpr int kMaxExtrapPx = (kRawMaxLocalHalf + 4) * 2;  // +/-40 full-res px max from global shift
+    outDx = clampInt(quantEven(fdx), grid.gdx - kMaxExtrapPx, grid.gdx + kMaxExtrapPx);
+    outDy = clampInt(quantEven(fdy), grid.gdy - kMaxExtrapPx, grid.gdy + kMaxExtrapPx);
+}
+
+// Estimates 4x3 Bayer-locked tile shifts on half-res green proxies (1 half-res px = 2 full-res Bayer px),
+// with coarse-to-fine pyramid search and 2-pass IRLS affine regularization to fill flat tiles and reject moving objects.
+void alignRawTiles(
+    const uint8_t* ref0,
+    const GreyLevel* ref1,
+    const GreyLevel* ref2,
+    const uint8_t* img0,
+    int hw,
+    int hh,
+    int gHdx,
+    int gHdy,
+    float gainK,
+    RawTileGrid& out
+) {
+    out.gdx = gHdx * 2;
+    out.gdy = gHdy * 2;
+    out.maxDeltaPx = 0;
+    for (int t = 0; t < kRawTileCount; ++t) {
+        out.dx[t] = out.gdx;
+        out.dy[t] = out.gdy;
+    }
+    if (ref1 == nullptr || hw < 96 || hh < 96) return;
+
+    uint8_t gLut[256];
+    const float sqrtG = std::sqrt(std::max(0.25f, gainK));
+    for (int v = 0; v < 256; ++v) {
+        gLut[v] = static_cast<uint8_t>(clampInt(static_cast<int>(std::lround(v * sqrtG)), 0, 255));
+    }
+
+    const GreyLevel img1 = halveGrey(img0, hw, hh);
+    const bool useL2 = (ref2 != nullptr && ref2->w >= 64 && ref2->h >= 48);
+    GreyLevel img2{0, 0, {}};
+    if (useL2) img2 = halveGrey(img1.g.data(), img1.w, img1.h);
+
+    auto sadLevel = [&](const uint8_t* r, const uint8_t* im, int lw, int lh,
+                        int tx, int ty, int sdx, int sdy, int step) -> double {
+        const int tw = lw / kRawTileCols;
+        const int th = lh / kRawTileRows;
+        const int pad = std::max(2, std::min(6, std::min(tw, th) / 10));
+        const int x0 = tx * tw + pad;
+        const int x1 = std::min(lw - pad, (tx + 1) * tw - pad);
+        const int y0 = ty * th + pad;
+        const int y1 = std::min(lh - pad, (ty + 1) * th - pad);
+        const int yStart = std::max(y0, -sdy);
+        const int yEnd = std::min(y1, lh - sdy);
+        const int xStart = std::max(x0, -sdx);
+        const int xEnd = std::min(x1, lw - sdx);
+        int64_t sum = 0;
+        int64_t cnt = 0;
+        for (int y = yStart; y < yEnd; y += step) {
+            const uint8_t* ra = r + static_cast<size_t>(y) * lw;
+            const uint8_t* rb = im + static_cast<size_t>(y + sdy) * lw + sdx;
+            for (int x = xStart; x < xEnd; x += step) {
+                sum += std::abs(static_cast<int>(ra[x]) - static_cast<int>(gLut[rb[x]]));
+                cnt++;
+            }
+        }
+        return (cnt > 24) ? (static_cast<double>(sum) / static_cast<double>(cnt)) : 1e300;
+    };
+
+    float mDx[kRawTileCount];
+    float mDy[kRawTileCount];
+    bool measured[kRawTileCount]{};
+    int measuredCount = 0;
+
+    const int stepL0 = (hw >= 1000) ? 4 : 2;
+    const int stepL1 = (ref1->w >= 600) ? 3 : 2;
+    const int stepL2 = (useL2 && ref2->w >= 400) ? 2 : 1;
+
+    for (int ty = 0; ty < kRawTileRows; ++ty) {
+        for (int tx = 0; tx < kRawTileCols; ++tx) {
+            const int t = ty * kRawTileCols + tx;
+            mDx[t] = static_cast<float>(gHdx);
+            mDy[t] = static_cast<float>(gHdy);
+
+            // Check texture on 2x2-averaged L1 proxy so high-ISO pixel noise doesn't look like texture.
+            const int tw1 = ref1->w / kRawTileCols;
+            const int th1 = ref1->h / kRawTileRows;
+            const int pad1 = std::max(2, std::min(6, std::min(tw1, th1) / 10));
+            const int x0 = tx * tw1 + pad1;
+            const int x1 = std::min(ref1->w - pad1 - 1, (tx + 1) * tw1 - pad1);
+            const int y0 = ty * th1 + pad1;
+            const int y1 = std::min(ref1->h - pad1 - 1, (ty + 1) * th1 - pad1);
+            if (x1 <= x0 || y1 <= y0) continue;
+
+            int64_t grad = 0;
+            int64_t gCnt = 0;
+            for (int yy = y0; yy < y1; yy += stepL1) {
+                const uint8_t* row = ref1->g.data() + static_cast<size_t>(yy) * ref1->w;
+                const uint8_t* rowN = row + ref1->w;
+                for (int xx = x0; xx < x1; xx += stepL1) {
+                    grad += std::abs(static_cast<int>(row[xx + 1]) - static_cast<int>(row[xx])) +
+                            std::abs(static_cast<int>(rowN[xx]) - static_cast<int>(row[xx]));
+                    gCnt++;
+                }
+            }
+            if (gCnt == 0 || static_cast<double>(grad) / static_cast<double>(gCnt) < 2.5) continue;
+
+            int best1x = static_cast<int>(std::lround(gHdx * 0.5f));
+            int best1y = static_cast<int>(std::lround(gHdy * 0.5f));
+            const int min1x = best1x - (kRawMaxLocalHalf / 2);
+            const int max1x = best1x + (kRawMaxLocalHalf / 2);
+            const int min1y = best1y - (kRawMaxLocalHalf / 2);
+            const int max1y = best1y + (kRawMaxLocalHalf / 2);
+
+            if (useL2) {
+                const int b2x = static_cast<int>(std::lround(gHdx * 0.25f));
+                const int b2y = static_cast<int>(std::lround(gHdy * 0.25f));
+                double best2 = sadLevel(ref2->g.data(), img2.g.data(), ref2->w, ref2->h, tx, ty, b2x, b2y, stepL2);
+                int ox2 = 0, oy2 = 0;
+                for (int oy = -4; oy <= 4; ++oy) {
+                    for (int ox = -4; ox <= 4; ++ox) {
+                        if (ox == 0 && oy == 0) continue;
+                        const double c = sadLevel(ref2->g.data(), img2.g.data(), ref2->w, ref2->h, tx, ty, b2x + ox, b2y + oy, stepL2);
+                        if (c < best2) { best2 = c; ox2 = ox; oy2 = oy; }
+                    }
+                }
+                const int c1x = clampInt((b2x + ox2) * 2, min1x, max1x);
+                const int c1y = clampInt((b2y + oy2) * 2, min1y, max1y);
+                double best1 = sadLevel(ref1->g.data(), img1.g.data(), ref1->w, ref1->h, tx, ty, c1x, c1y, stepL1);
+                best1x = c1x; best1y = c1y;
+                for (int oy = -2; oy <= 2; ++oy) {
+                    for (int ox = -2; ox <= 2; ++ox) {
+                        if (ox == 0 && oy == 0) continue;
+                        const int nx = c1x + ox;
+                        const int ny = c1y + oy;
+                        if (nx < min1x || nx > max1x || ny < min1y || ny > max1y) continue;
+                        const double c = sadLevel(ref1->g.data(), img1.g.data(), ref1->w, ref1->h, tx, ty, nx, ny, stepL1);
+                        if (c < best1) { best1 = c; best1x = nx; best1y = ny; }
+                    }
+                }
+            } else {
+                const int b1x = best1x, b1y = best1y;
+                double best1 = sadLevel(ref1->g.data(), img1.g.data(), ref1->w, ref1->h, tx, ty, b1x, b1y, stepL1);
+                int cx = b1x, cy = b1y;
+                for (int oy = -8; oy <= 8; oy += 2) {
+                    for (int ox = -8; ox <= 8; ox += 2) {
+                        if (ox == 0 && oy == 0) continue;
+                        const double c = sadLevel(ref1->g.data(), img1.g.data(), ref1->w, ref1->h, tx, ty, b1x + ox, b1y + oy, stepL1);
+                        if (c < best1) { best1 = c; cx = b1x + ox; cy = b1y + oy; }
+                    }
+                }
+                best1x = cx; best1y = cy;
+                for (int oy = -1; oy <= 1; ++oy) {
+                    for (int ox = -1; ox <= 1; ++ox) {
+                        if (ox == 0 && oy == 0) continue;
+                        const int nx = cx + ox;
+                        const int ny = cy + oy;
+                        if (nx < min1x || nx > max1x || ny < min1y || ny > max1y) continue;
+                        const double c = sadLevel(ref1->g.data(), img1.g.data(), ref1->w, ref1->h, tx, ty, nx, ny, stepL1);
+                        if (c < best1) { best1 = c; best1x = nx; best1y = ny; }
+                    }
+                }
+            }
+
+            // Fine refinement at half-res (exact 2 full-res Bayer px step).
+            const int c0x = clampInt(best1x * 2, gHdx - kRawMaxLocalHalf, gHdx + kRawMaxLocalHalf);
+            const int c0y = clampInt(best1y * 2, gHdy - kRawMaxLocalHalf, gHdy + kRawMaxLocalHalf);
+            const double baseCost = sadLevel(ref0, img0, hw, hh, tx, ty, gHdx, gHdy, stepL0);
+            double bestCost = sadLevel(ref0, img0, hw, hh, tx, ty, c0x, c0y, stepL0);
+            int best0x = c0x, best0y = c0y;
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    if (ox == 0 && oy == 0) continue;
+                    const int nx = c0x + ox;
+                    const int ny = c0y + oy;
+                    if (std::abs(nx - gHdx) > kRawMaxLocalHalf || std::abs(ny - gHdy) > kRawMaxLocalHalf) continue;
+                    const double c = sadLevel(ref0, img0, hw, hh, tx, ty, nx, ny, stepL0);
+                    if (c < bestCost) { bestCost = c; best0x = nx; best0y = ny; }
+                }
+            }
+            if (bestCost < baseCost * 0.96) {
+                mDx[t] = static_cast<float>(best0x);
+                mDy[t] = static_cast<float>(best0y);
+            }
+            measured[t] = true;
+            measuredCount++;
+        }
+    }
+
+    // 2-pass IRLS 2D affine regularization: predicts flat corner tiles and rejects moving-subject tile spikes.
+    bool hasAffine = false;
+    double cxFit[3] = {static_cast<double>(gHdx), 0.0, 0.0};
+    double cyFit[3] = {static_cast<double>(gHdy), 0.0, 0.0};
+    if (measuredCount >= 4) {
+        double wt[kRawTileCount];
+        for (int t = 0; t < kRawTileCount; ++t) wt[t] = measured[t] ? 1.0 : 0.0;
+        for (int iter = 0; iter < 2; ++iter) {
+            double ata[3][3] = {};
+            double bx[3] = {};
+            double by[3] = {};
+            for (int ty = 0; ty < kRawTileRows; ++ty) {
+                for (int tx = 0; tx < kRawTileCols; ++tx) {
+                    const int t = ty * kRawTileCols + tx;
+                    if (wt[t] <= 0.0) continue;
+                    const double bVec[3] = {1.0, static_cast<double>(tx) - 1.5, static_cast<double>(ty) - 1.0};
+                    for (int r = 0; r < 3; ++r) {
+                        bx[r] += wt[t] * bVec[r] * mDx[t];
+                        by[r] += wt[t] * bVec[r] * mDy[t];
+                        for (int c = 0; c < 3; ++c) ata[r][c] += wt[t] * bVec[r] * bVec[c];
+                    }
+                }
+            }
+            if (!solve3x3(ata, bx, cxFit) || !solve3x3(ata, by, cyFit)) {
+                hasAffine = false;
+                break;
+            }
+            hasAffine = true;
+            if (iter == 0) {
+                for (int ty = 0; ty < kRawTileRows; ++ty) {
+                    for (int tx = 0; tx < kRawTileCols; ++tx) {
+                        const int t = ty * kRawTileCols + tx;
+                        if (!measured[t]) continue;
+                        const double u = static_cast<double>(tx) - 1.5;
+                        const double v = static_cast<double>(ty) - 1.0;
+                        const double px = cxFit[0] + cxFit[1] * u + cxFit[2] * v;
+                        const double py = cyFit[0] + cyFit[1] * u + cyFit[2] * v;
+                        const double r2 = (mDx[t] - px) * (mDx[t] - px) + (mDy[t] - py) * (mDy[t] - py);
+                        wt[t] = 1.0 / (1.0 + r2 * 0.25);
+                    }
+                }
+            }
+        }
+    }
+
+    int maxDelta = 0;
+    for (int ty = 0; ty < kRawTileRows; ++ty) {
+        for (int tx = 0; tx < kRawTileCols; ++tx) {
+            const int t = ty * kRawTileCols + tx;
+            float fx = mDx[t];
+            float fy = mDy[t];
+            if (hasAffine) {
+                const double u = static_cast<double>(tx) - 1.5;
+                const double v = static_cast<double>(ty) - 1.0;
+                const float px = static_cast<float>(cxFit[0] + cxFit[1] * u + cxFit[2] * v);
+                const float py = static_cast<float>(cyFit[0] + cyFit[1] * u + cyFit[2] * v);
+                if (!measured[t]) {
+                    fx = px;
+                    fy = py;
+                } else {
+                    const float dist = std::hypot(fx - px, fy - py);
+                    if (dist > 3.5f) {
+                        fx = px;
+                        fy = py;
+                    } else {
+                        fx = 0.75f * fx + 0.25f * px;
+                        fy = 0.75f * fy + 0.25f * py;
+                    }
+                }
+            }
+            const int hx = clampInt(static_cast<int>(std::lround(fx)), gHdx - kRawMaxLocalHalf, gHdx + kRawMaxLocalHalf);
+            const int hy = clampInt(static_cast<int>(std::lround(fy)), gHdy - kRawMaxLocalHalf, gHdy + kRawMaxLocalHalf);
+            out.dx[t] = hx * 2;
+            out.dy[t] = hy * 2;
+            maxDelta = std::max(maxDelta, std::max(std::abs(out.dx[t] - out.gdx), std::abs(out.dy[t] - out.gdy)));
+        }
+    }
+    out.maxDeltaPx = maxDelta;
+}
+
+// Merges a horizontal segment [segX0, segX1) of a 2-row Bayer pair across m aligned frames
+// using 2x2 quad-coupled Tukey biweight rejection so all 4 Bayer phases share one motion weight.
+void mergeBayerSegment(
     const uint16_t* const* row0Ptrs,
     const uint16_t* const* row1Ptrs,
     const uint8_t* rowValid,
@@ -1296,8 +1652,9 @@ void mergeBayerRowPair(
     int m,
     int refIdx,
     int w,
-    int commonX0,
-    int commonX1,
+    int segX0,
+    int segX1,
+    bool allHorizInBounds,
     float blk,
     float wht,
     float clipThresh,
@@ -1373,14 +1730,12 @@ void mergeBayerRowPair(
         }
     };
 
-    if (commonX0 >= commonX1) {
-        mergeScalarRange(0, w);
+    if (!allHorizInBounds) {
+        mergeScalarRange(segX0, segX1);
         return;
     }
 
-    if (commonX0 > 0) mergeScalarRange(0, commonX0);
-
-    int x = commonX0;
+    int x = segX0;
 #if STEADY_HAS_NEON
     const float32x4_t vZero = vdupq_n_f32(0.0f);
     const float32x4_t vOne = vdupq_n_f32(1.0f);
@@ -1393,7 +1748,7 @@ void mergeBayerRowPair(
     const float32x4_t vShotSlope = vdupq_n_f32(shotSlope);
     const float32x4_t vTukey = vdupq_n_f32(kTukeyScale);
 
-    for (; x + 8 <= commonX1; x += 8) {
+    for (; x + 8 <= segX1; x += 8) {
         const uint16x4x2_t r0Pair = vld2_u16(ref0 + x);
         const uint16x4x2_t r1Pair = vld2_u16(ref1 + x);
         const float32x4_t f00 = vcvtq_f32_u32(vmovl_u16(r0Pair.val[0]));
@@ -1481,7 +1836,7 @@ void mergeBayerRowPair(
     }
 #endif
 
-    if (x < w) mergeScalarRange(x, w);
+    if (x < segX1) mergeScalarRange(x, segX1);
 }
 
 std::string stackRawFilesImpl(
@@ -1612,7 +1967,7 @@ std::string stackRawFilesImpl(
     }
     const int64_t readMs = nowMs() - tRead0;
 
-    // Stage 2: Pick sharpest reference anchor and compute Bayer-locked (even) shifts in parallel.
+    // Stage 2: Pick sharpest anchor, align global shift, then refine 4x3 Bayer-locked tile grid in parallel.
     const int64_t tAlign0 = nowMs();
     std::vector<double> sharp(static_cast<size_t>(m), 0.0);
     for (int k = 0; k < m; ++k) {
@@ -1628,8 +1983,6 @@ std::string stackRawFilesImpl(
     }
     outRefIdx = refIdx;
 
-    std::vector<int> dx(static_cast<size_t>(m), 0);
-    std::vector<int> dy(static_cast<size_t>(m), 0);
     std::vector<float> gain(static_cast<size_t>(m), 1.0f);
     for (int k = 0; k < m; ++k) {
         if (k == refIdx) continue;
@@ -1643,6 +1996,16 @@ std::string stackRawFilesImpl(
         }
     }
 
+    GreyLevel refL1{0, 0, {}};
+    GreyLevel refL2{0, 0, {}};
+    const bool hasL1 = (hw >= 96 && hh >= 96);
+    const bool hasL2 = (hw >= 256 && hh >= 256);
+    if (hasL1) {
+        refL1 = halveGrey(halfGrey[refIdx].data(), hw, hh);
+        if (hasL2) refL2 = halveGrey(refL1.g.data(), refL1.w, refL1.h);
+    }
+
+    std::vector<RawTileGrid> tileGrids(static_cast<size_t>(m));
     auto alignFrame = [&](int k) {
         int hdx = 0;
         int hdy = 0;
@@ -1650,9 +2013,14 @@ std::string stackRawFilesImpl(
         if (std::fabs(gain[k] - 1.0f) < 0.08f) {
             refineHalfShiftSad(halfGrey[refIdx].data(), halfGrey[k].data(), hw, hh, hdx, hdy);
         }
-        // Multiply by 2 to lock Bayer CFA phase (even dx and even dy).
-        dx[k] = hdx * 2;
-        dy[k] = hdy * 2;
+        alignRawTiles(
+            halfGrey[refIdx].data(),
+            hasL1 ? &refL1 : nullptr,
+            hasL2 ? &refL2 : nullptr,
+            halfGrey[k].data(),
+            hw, hh, hdx, hdy, gain[k],
+            tileGrids[k]
+        );
     };
 
     {
@@ -1662,9 +2030,18 @@ std::string stackRawFilesImpl(
         }
         for (auto& th : workers) th.join();
     }
-    // Release half-res proxies before allocating strip merge buffers (keeps peak RAM < 16 MB).
+    int maxTileDeltaPx = 0;
+    for (int k = 0; k < m; ++k) {
+        if (k != refIdx) maxTileDeltaPx = std::max(maxTileDeltaPx, tileGrids[k].maxDeltaPx);
+    }
+
+    // Release half-res proxies before allocating strip merge buffers (keeps peak RAM low).
     halfGrey.clear();
     halfGrey.shrink_to_fit();
+    refL1.g.clear();
+    refL1.g.shrink_to_fit();
+    refL2.g.clear();
+    refL2.g.shrink_to_fit();
     const int64_t alignMs = nowMs() - tAlign0;
 
     // Stage 3: Calibrate sensor noise floor and stream 128-row Bayer strips to output.
@@ -1693,7 +2070,9 @@ std::string stackRawFilesImpl(
         const int calIdx = (refIdx == 0) ? 1 : 0;
         const int midY = ((h / 2) & ~1);
         const int calRows = std::min(32, h - midY);
-        const int sy = midY + dy[calIdx];
+        int cdx = 0, cdy = 0;
+        evalEvenTileShift(tileGrids[calIdx], w, h, w / 2, midY, cdx, cdy);
+        const int sy = midY + cdy;
         if (calRows >= 4 && sy >= 0 && sy + calRows <= h) {
             std::vector<uint16_t> bRef(static_cast<size_t>(calRows) * w);
             std::vector<uint16_t> bCmp(static_cast<size_t>(calRows) * w);
@@ -1701,8 +2080,8 @@ std::string stackRawFilesImpl(
             readRawRows(inFps[calIdx], w, sy, calRows, bCmp.data());
             std::vector<float> diffs;
             diffs.reserve(4096);
-            const int xStart = std::max(0, -dx[calIdx]);
-            const int xEnd = std::min(w, w - dx[calIdx]);
+            const int xStart = std::max(w / 4, -cdx);
+            const int xEnd = std::min((w * 3) / 4, w - cdx);
             const int xStep = std::max(2, ((xEnd - xStart) / 256) & ~1);
             const float lowCut = blk + 0.35f * dynRange;
             const float gk = gain[calIdx];
@@ -1711,7 +2090,7 @@ std::string stackRawFilesImpl(
                 const uint16_t* p1 = bCmp.data() + static_cast<size_t>(r) * w;
                 for (int x = xStart; x < xEnd; x += xStep) {
                     const float v0 = static_cast<float>(p0[x]);
-                    const float vkRaw = static_cast<float>(p1[x + dx[calIdx]]);
+                    const float vkRaw = static_cast<float>(p1[x + cdx]);
                     if (v0 < lowCut && vkRaw < clipThresh) {
                         const float vk = (gk == 1.0f) ? vkRaw : (blk + (vkRaw - blk) * gk);
                         diffs.push_back(std::fabs(vk - v0));
@@ -1729,22 +2108,15 @@ std::string stackRawFilesImpl(
     const float sigmaSq = sigmaEst * sigmaEst;
     const float shotSlope = std::max(dynRange / 2500.0f, sigmaEst * 0.18f);
 
-    int commonX0 = 0;
-    int commonX1 = w;
-    for (int k = 0; k < m; ++k) {
-        if (k == refIdx) continue;
-        commonX0 = std::max(commonX0, std::max(0, -dx[k]));
-        commonX1 = std::min(commonX1, std::min(w, w - dx[k]));
-    }
-    commonX0 = (commonX0 + 1) & ~1;
-    commonX1 = commonX1 & ~1;
-
     constexpr int kStripRows = 128;  // Always even
+    constexpr int kSegWidth = 64;    // Even and multiple of 8 for contiguous NEON vld2_u16/vst2_u16
+    const int numSegs = (w + kSegWidth - 1) / kSegWidth;
+
     std::vector<std::vector<uint16_t>> strips(static_cast<size_t>(m));
-    for (int k = 0; k < m; ++k) {
-        strips[k].resize(static_cast<size_t>(kStripRows) * static_cast<size_t>(w));
-    }
+    strips[refIdx].resize(static_cast<size_t>(kStripRows) * static_cast<size_t>(w));
     std::vector<uint16_t> outStrip(static_cast<size_t>(kStripRows) * static_cast<size_t>(w));
+    std::vector<int> readS0(static_cast<size_t>(m), 0);
+    std::vector<int> readS1(static_cast<size_t>(m), 0);
 
     const unsigned hwThreads = std::thread::hardware_concurrency();
     const int numThreads = static_cast<int>(std::min(4u, std::max(1u, hwThreads)));
@@ -1752,22 +2124,32 @@ std::string stackRawFilesImpl(
     for (int y0 = 0; y0 < h; y0 += kStripRows) {
         const int rows = std::min(kStripRows, h - y0);
         readRawRows(inFps[refIdx], w, y0, rows, strips[refIdx].data());
+        readS0[refIdx] = y0;
+        readS1[refIdx] = y0 + rows;
 
-        std::vector<int> validStart(static_cast<size_t>(m), 0);
-        std::vector<int> validEnd(static_cast<size_t>(m), rows);
+        // Compute exact vertical read window [readS0[k], readS1[k]) covering all tile shifts in this strip.
+        const int yLast = y0 + rows - 2;
         for (int k = 0; k < m; ++k) {
             if (k == refIdx) continue;
-            const int sy0 = y0 + dy[k];
-            const int rStart = std::max(0, -sy0);
-            const int rEnd = std::min(rows, h - sy0);
-            validStart[k] = rStart;
-            validEnd[k] = rEnd;
-            if (rEnd > rStart) {
-                readRawRows(
-                    inFps[k], w, sy0 + rStart, rEnd - rStart,
-                    strips[k].data() + static_cast<size_t>(rStart) * w
-                );
+            int minSy = h;
+            int maxSy = -2;
+            for (int s = 0; s < numSegs; ++s) {
+                const int segX0 = s * kSegWidth;
+                const int segX1 = std::min(w, segX0 + kSegWidth);
+                const int midX = (segX0 + segX1) / 2;
+                int d0x, d0y, d1x, d1y;
+                evalEvenTileShift(tileGrids[k], w, h, midX, y0, d0x, d0y);
+                evalEvenTileShift(tileGrids[k], w, h, midX, yLast, d1x, d1y);
+                minSy = std::min(minSy, std::min(y0 + d0y, yLast + d1y));
+                maxSy = std::max(maxSy, std::max(y0 + d0y, yLast + d1y));
             }
+            const int s0 = clampInt(minSy, 0, h);
+            const int s1 = clampInt(maxSy + 2, s0, h);
+            readS0[k] = s0;
+            readS1[k] = s1;
+            const size_t needSamples = static_cast<size_t>(s1 - s0) * static_cast<size_t>(w);
+            if (strips[k].size() < needSamples) strips[k].resize(needSamples);
+            if (s1 > s0) readRawRows(inFps[k], w, s0, s1 - s0, strips[k].data());
         }
 
         const int rowPairs = rows / 2;
@@ -1775,21 +2157,53 @@ std::string stackRawFilesImpl(
             const uint16_t* r0Ptrs[8];
             const uint16_t* r1Ptrs[8];
             uint8_t rValid[8];
+            int segDx[8];
             for (int p = pStart; p < pEnd; ++p) {
                 const int r = p * 2;
-                for (int k = 0; k < m; ++k) {
-                    const bool ok = (k == refIdx) || (r >= validStart[k] && (r + 1) < validEnd[k]);
-                    rValid[k] = ok ? 1 : 0;
-                    r0Ptrs[k] = ok ? (strips[k].data() + static_cast<size_t>(r) * w) : nullptr;
-                    r1Ptrs[k] = ok ? (strips[k].data() + static_cast<size_t>(r + 1) * w) : nullptr;
+                const int y = y0 + r;
+                const uint16_t* refR0 = strips[refIdx].data() + static_cast<size_t>(r) * w;
+                const uint16_t* refR1 = strips[refIdx].data() + static_cast<size_t>(r + 1) * w;
+                uint16_t* outR0 = outStrip.data() + static_cast<size_t>(r) * w;
+                uint16_t* outR1 = outStrip.data() + static_cast<size_t>(r + 1) * w;
+
+                for (int s = 0; s < numSegs; ++s) {
+                    const int segX0 = s * kSegWidth;
+                    const int segX1 = std::min(w, segX0 + kSegWidth);
+                    const int midX = (segX0 + segX1) / 2;
+                    bool allInBounds = true;
+
+                    for (int k = 0; k < m; ++k) {
+                        if (k == refIdx) {
+                            rValid[k] = 1;
+                            r0Ptrs[k] = refR0;
+                            r1Ptrs[k] = refR1;
+                            segDx[k] = 0;
+                        } else {
+                            int sdx = 0, sdy = 0;
+                            evalEvenTileShift(tileGrids[k], w, h, midX, y, sdx, sdy);
+                            const int sy = y + sdy;
+                            const bool ok = (sy >= readS0[k] && (sy + 1) < readS1[k]);
+                            rValid[k] = ok ? 1 : 0;
+                            segDx[k] = sdx;
+                            if (ok) {
+                                const size_t localRow = static_cast<size_t>(sy - readS0[k]);
+                                r0Ptrs[k] = strips[k].data() + localRow * w;
+                                r1Ptrs[k] = strips[k].data() + (localRow + 1) * w;
+                                if (segX0 + sdx < 0 || segX1 + sdx > w) allInBounds = false;
+                            } else {
+                                r0Ptrs[k] = nullptr;
+                                r1Ptrs[k] = nullptr;
+                            }
+                        }
+                    }
+
+                    mergeBayerSegment(
+                        r0Ptrs, r1Ptrs, rValid, segDx, gain.data(),
+                        m, refIdx, w, segX0, segX1, allInBounds,
+                        blk, wht, clipThresh, sigmaSq, shotSlope,
+                        outR0, outR1
+                    );
                 }
-                mergeBayerRowPair(
-                    r0Ptrs, r1Ptrs, rValid, dx.data(), gain.data(),
-                    m, refIdx, w, commonX0, commonX1,
-                    blk, wht, clipThresh, sigmaSq, shotSlope,
-                    outStrip.data() + static_cast<size_t>(r) * w,
-                    outStrip.data() + static_cast<size_t>(r + 1) * w
-                );
             }
         };
 
@@ -1822,22 +2236,22 @@ std::string stackRawFilesImpl(
     for (int k = 0; k < m; ++k) {
         if (k > 0) shiftStr += ",";
         char sb[32];
-        std::snprintf(sb, sizeof(sb), "(%+d,%+d)", dx[k], dy[k]);
+        std::snprintf(sb, sizeof(sb), "(%+d,%+d)", tileGrids[k].gdx, tileGrids[k].gdy);
         shiftStr += sb;
     }
-    char summary[256];
+    char summary[288];
     std::snprintf(
         summary, sizeof(summary),
-        "ok|ref=%d|sig=%.1f|read=%lldms align=%lldms merge=%lldms|shifts=%s",
+        "ok|ref=%d|sig=%.1f|read=%lldms align=%lldms merge=%lldms|shifts=%s|tiles=4x3(maxd=%dpx)",
         refIdx, sigmaEst,
         static_cast<long long>(readMs),
         static_cast<long long>(alignMs),
         static_cast<long long>(mergeMs),
-        shiftStr.c_str()
+        shiftStr.c_str(),
+        maxTileDeltaPx
     );
     return std::string(summary);
 }
-
 }  // namespace
 
 extern "C" JNIEXPORT jstring JNICALL
