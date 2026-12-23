@@ -44,6 +44,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -159,6 +160,7 @@ class MainActivity : ComponentActivity() {
     private var rawJpegSupported = false
     private var rawMode = RawMode.PLUS_JPEG
     private var boundRawMode = RawMode.SINGLE
+    private val rawResultCache = RawResultCache()
     private var hdrEngine = HdrEngine.STEADY
     private var boundHdrEngine = HdrEngine.STEADY
     private var metrics = ""
@@ -768,6 +770,7 @@ class MainActivity : ComponentActivity() {
         analyzer.cancel()
         renderer.cancel()
         handler.removeCallbacksAndMessages(null)
+        rawResultCache.clear()
         processor?.release()
         super.onDestroy()
     }
@@ -1283,6 +1286,13 @@ class MainActivity : ComponentActivity() {
         return ResolutionStrategy(target, ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
     }
 
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun buildRawStackCapture(): ImageCapture {
+        val builder = ImageCapture.Builder().setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW)
+        Camera2Interop.Extender(builder).setSessionCaptureCallback(rawResultCache.callback)
+        return builder.build()
+    }
+
     private fun buildStandardPhotoCapture(
         fastBurst: Boolean,
         directSingleShot: Boolean,
@@ -1321,6 +1331,7 @@ class MainActivity : ComponentActivity() {
                     .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
                     .setJpegQuality(97)
                     .build()
+                activeRaw == RawMode.STACK && rawSupported -> buildRawStackCapture()
                 rawSupported -> {
                     if (activeRaw == RawMode.PLUS_JPEG) activeRaw = RawMode.SINGLE
                     ImageCapture.Builder()
@@ -1408,7 +1419,7 @@ class MainActivity : ComponentActivity() {
             Shot.TELEPORT -> "Photo mode: TELEPORT (4-frame fast telephoto stack)"
             Shot.RAW -> when (boundRawMode) {
                 RawMode.PLUS_JPEG -> "Photo mode: RAW+JPEG (DNG + preview JPEG)"
-                RawMode.STACK -> "Photo mode: RAW STACK (4-frame DNG probe, Step 5A)"
+                RawMode.STACK -> "Photo mode: RAW STACK (4-frame 16-bit Bayer stack)"
                 RawMode.SINGLE -> "Photo mode: RAW (unprocessed DNG)"
             }
             else -> when (boundHdrEngine) {
@@ -1475,7 +1486,12 @@ class MainActivity : ComponentActivity() {
         updateShutterVisual()
         meter.start(boundRawMode.tag)
         if (boundRawMode == RawMode.STACK) {
-            RawStackShooter(this, cap, handler, mainExecutor, { showStatus(it) }) { finishPhoto(it) }.start()
+            val chars = runCatching { backCamera() }.getOrNull()
+            if (chars == null) {
+                finishPhoto("RAW stack failed: camera characteristics unreadable")
+                return
+            }
+            RawStackShooter(this, cap, chars, rawResultCache, handler, { showStatus(it) }) { finishPhoto(it) }.start()
         } else {
             RawShooter(
                 this, cap, handler, mainExecutor, { showStatus(it) }, { finishPhoto(it) },

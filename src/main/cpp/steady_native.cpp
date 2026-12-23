@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -1209,6 +1210,634 @@ std::string formatDngProbe(const DngInfo& d) {
     return std::string(buf);
 }
 
+
+inline void readRawRows(
+    FILE* fp,
+    int w,
+    int sy0,
+    int count,
+    uint16_t* dst
+) {
+    if (count <= 0) return;
+    const uint64_t byteOff = static_cast<uint64_t>(sy0) * static_cast<uint64_t>(w) * sizeof(uint16_t);
+    const size_t totalSamples = static_cast<size_t>(count) * static_cast<size_t>(w);
+    if (std::fseek(fp, static_cast<long>(byteOff), SEEK_SET) == 0) {
+        const size_t got = std::fread(dst, sizeof(uint16_t), totalSamples, fp);
+        if (got < totalSamples) {
+            std::memset(dst + got, 0, (totalSamples - got) * sizeof(uint16_t));
+        }
+    } else {
+        std::memset(dst, 0, totalSamples * sizeof(uint16_t));
+    }
+}
+
+// Refines an initial half-res shift by +/-1 pixel using L1 SAD when exposure matches closely.
+void refineHalfShiftSad(
+    const uint8_t* ref,
+    const uint8_t* img,
+    int hw,
+    int hh,
+    int& dx,
+    int& dy
+) {
+    auto sadCost = [&](int sdx, int sdy) -> double {
+        const int yStart = std::max(0, -sdy);
+        const int yEnd = std::min(hh, hh - sdy);
+        const int xStart = std::max(0, -sdx);
+        const int xEnd = std::min(hw, hw - sdx);
+        int64_t sum = 0;
+        int64_t cnt = 0;
+        for (int y = yStart; y < yEnd; y += 4) {
+            const uint8_t* ra = ref + static_cast<size_t>(y) * hw;
+            const uint8_t* rb = img + static_cast<size_t>(y + sdy) * hw + sdx;
+            for (int x = xStart; x < xEnd; x += 4) {
+                sum += std::abs(static_cast<int>(ra[x]) - static_cast<int>(rb[x]));
+                cnt++;
+            }
+        }
+        return (cnt > 64) ? (static_cast<double>(sum) / static_cast<double>(cnt)) : 1e300;
+    };
+
+    double best = sadCost(dx, dy);
+    int bx = dx;
+    int by = dy;
+    for (int oy = -1; oy <= 1; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
+            if (ox == 0 && oy == 0) continue;
+            const double c = sadCost(dx + ox, dy + oy);
+            if (c < best * 0.995) {
+                best = c;
+                bx = dx + ox;
+                by = dy + oy;
+            }
+        }
+    }
+    dx = bx;
+    dy = by;
+}
+
+#if STEADY_HAS_NEON
+inline float32x4_t neonRecip(float32x4_t x) {
+    float32x4_t inv = vrecpeq_f32(x);
+    inv = vmulq_f32(inv, vrecpsq_f32(x, inv));
+    inv = vmulq_f32(inv, vrecpsq_f32(x, inv));
+    return inv;
+}
+#endif
+
+// Merges a 2-row Bayer pair (even y, odd y+1) across m aligned frames using 2x2 quad-coupled
+// Tukey biweight rejection so all 4 Bayer phases share one motion weight (zero color fringing).
+void mergeBayerRowPair(
+    const uint16_t* const* row0Ptrs,
+    const uint16_t* const* row1Ptrs,
+    const uint8_t* rowValid,
+    const int* dx,
+    const float* gain,
+    int m,
+    int refIdx,
+    int w,
+    int commonX0,
+    int commonX1,
+    float blk,
+    float wht,
+    float clipThresh,
+    float sigmaSq,
+    float shotSlope,
+    uint16_t* out0,
+    uint16_t* out1
+) {
+    constexpr float kTukeyScale = 24.5f;  // (3.5^2) * 2 (pairwise noise variance)
+    const uint16_t* ref0 = row0Ptrs[refIdx];
+    const uint16_t* ref1 = row1Ptrs[refIdx];
+
+    auto mergeScalarRange = [&](int xStart, int xEnd) {
+        for (int x = xStart; x < xEnd; x += 2) {
+            const float f00 = static_cast<float>(ref0[x]);
+            const float f01 = static_cast<float>(ref0[x + 1]);
+            const float f10 = static_cast<float>(ref1[x]);
+            const float f11 = static_cast<float>(ref1[x + 1]);
+
+            const float avgSig = std::max(0.0f, 0.25f * (f00 + f01 + f10 + f11) - blk);
+            const float invLimitSq = 1.0f / (kTukeyScale * (sigmaSq + shotSlope * avgSig));
+            const bool refClipped = (f00 >= clipThresh) || (f01 >= clipThresh) ||
+                                    (f10 >= clipThresh) || (f11 >= clipThresh);
+
+            float s00 = f00;
+            float s01 = f01;
+            float s10 = f10;
+            float s11 = f11;
+            float wSum = 1.0f;
+
+            for (int k = 0; k < m; ++k) {
+                if (k == refIdx || !rowValid[k]) continue;
+                const int sx = x + dx[k];
+                if (sx < 0 || sx + 1 >= w) continue;
+
+                const float raw00 = static_cast<float>(row0Ptrs[k][sx]);
+                const float raw01 = static_cast<float>(row0Ptrs[k][sx + 1]);
+                const float raw10 = static_cast<float>(row1Ptrs[k][sx]);
+                const float raw11 = static_cast<float>(row1Ptrs[k][sx + 1]);
+
+                const bool kClipped = (raw00 >= clipThresh) || (raw01 >= clipThresh) ||
+                                      (raw10 >= clipThresh) || (raw11 >= clipThresh);
+                if (refClipped || kClipped) continue;
+
+                const float gk = gain[k];
+                const float k00 = (gk == 1.0f) ? raw00 : (blk + (raw00 - blk) * gk);
+                const float k01 = (gk == 1.0f) ? raw01 : (blk + (raw01 - blk) * gk);
+                const float k10 = (gk == 1.0f) ? raw10 : (blk + (raw10 - blk) * gk);
+                const float k11 = (gk == 1.0f) ? raw11 : (blk + (raw11 - blk) * gk);
+
+                const float d00 = k00 - f00;
+                const float d01 = k01 - f01;
+                const float d10 = k10 - f10;
+                const float d11 = k11 - f11;
+                const float meanD2 = 0.25f * (d00 * d00 + d01 * d01 + d10 * d10 + d11 * d11);
+                const float u = meanD2 * invLimitSq;
+                if (u < 1.0f) {
+                    const float t = 1.0f - u;
+                    const float wt = t * t;
+                    s00 += k00 * wt;
+                    s01 += k01 * wt;
+                    s10 += k10 * wt;
+                    s11 += k11 * wt;
+                    wSum += wt;
+                }
+            }
+
+            const float invW = 1.0f / wSum;
+            out0[x]     = static_cast<uint16_t>(clampFloat(s00 * invW, 0.0f, wht) + 0.5f);
+            out0[x + 1] = static_cast<uint16_t>(clampFloat(s01 * invW, 0.0f, wht) + 0.5f);
+            out1[x]     = static_cast<uint16_t>(clampFloat(s10 * invW, 0.0f, wht) + 0.5f);
+            out1[x + 1] = static_cast<uint16_t>(clampFloat(s11 * invW, 0.0f, wht) + 0.5f);
+        }
+    };
+
+    if (commonX0 >= commonX1) {
+        mergeScalarRange(0, w);
+        return;
+    }
+
+    if (commonX0 > 0) mergeScalarRange(0, commonX0);
+
+    int x = commonX0;
+#if STEADY_HAS_NEON
+    const float32x4_t vZero = vdupq_n_f32(0.0f);
+    const float32x4_t vOne = vdupq_n_f32(1.0f);
+    const float32x4_t vQuarter = vdupq_n_f32(0.25f);
+    const float32x4_t vHalf = vdupq_n_f32(0.5f);
+    const float32x4_t vBlk = vdupq_n_f32(blk);
+    const float32x4_t vWht = vdupq_n_f32(wht);
+    const float32x4_t vClip = vdupq_n_f32(clipThresh);
+    const float32x4_t vSigmaSq = vdupq_n_f32(sigmaSq);
+    const float32x4_t vShotSlope = vdupq_n_f32(shotSlope);
+    const float32x4_t vTukey = vdupq_n_f32(kTukeyScale);
+
+    for (; x + 8 <= commonX1; x += 8) {
+        const uint16x4x2_t r0Pair = vld2_u16(ref0 + x);
+        const uint16x4x2_t r1Pair = vld2_u16(ref1 + x);
+        const float32x4_t f00 = vcvtq_f32_u32(vmovl_u16(r0Pair.val[0]));
+        const float32x4_t f01 = vcvtq_f32_u32(vmovl_u16(r0Pair.val[1]));
+        const float32x4_t f10 = vcvtq_f32_u32(vmovl_u16(r1Pair.val[0]));
+        const float32x4_t f11 = vcvtq_f32_u32(vmovl_u16(r1Pair.val[1]));
+
+        const float32x4_t qSum = vaddq_f32(vaddq_f32(f00, f01), vaddq_f32(f10, f11));
+        const float32x4_t avgSig = vmaxq_f32(vZero, vsubq_f32(vmulq_f32(qSum, vQuarter), vBlk));
+        const float32x4_t limitSq = vmulq_f32(vTukey, vmlaq_f32(vSigmaSq, vShotSlope, avgSig));
+        const float32x4_t invLimitSq = neonRecip(limitSq);
+
+        const uint32x4_t refClipMask = vorrq_u32(
+            vorrq_u32(vcgeq_f32(f00, vClip), vcgeq_f32(f01, vClip)),
+            vorrq_u32(vcgeq_f32(f10, vClip), vcgeq_f32(f11, vClip))
+        );
+
+        float32x4_t s00 = f00;
+        float32x4_t s01 = f01;
+        float32x4_t s10 = f10;
+        float32x4_t s11 = f11;
+        float32x4_t wSum = vOne;
+
+        for (int k = 0; k < m; ++k) {
+            if (k == refIdx || !rowValid[k]) continue;
+            const int sx = x + dx[k];
+            const uint16x4x2_t k0Pair = vld2_u16(row0Ptrs[k] + sx);
+            const uint16x4x2_t k1Pair = vld2_u16(row1Ptrs[k] + sx);
+            float32x4_t k00 = vcvtq_f32_u32(vmovl_u16(k0Pair.val[0]));
+            float32x4_t k01 = vcvtq_f32_u32(vmovl_u16(k0Pair.val[1]));
+            float32x4_t k10 = vcvtq_f32_u32(vmovl_u16(k1Pair.val[0]));
+            float32x4_t k11 = vcvtq_f32_u32(vmovl_u16(k1Pair.val[1]));
+
+            const uint32x4_t kClipMask = vorrq_u32(
+                vorrq_u32(vcgeq_f32(k00, vClip), vcgeq_f32(k01, vClip)),
+                vorrq_u32(vcgeq_f32(k10, vClip), vcgeq_f32(k11, vClip))
+            );
+            const uint32x4_t validMask = vmvnq_u32(vorrq_u32(refClipMask, kClipMask));
+
+            const float gk = gain[k];
+            if (gk != 1.0f) {
+                const float32x4_t vGk = vdupq_n_f32(gk);
+                k00 = vmlaq_f32(vBlk, vsubq_f32(k00, vBlk), vGk);
+                k01 = vmlaq_f32(vBlk, vsubq_f32(k01, vBlk), vGk);
+                k10 = vmlaq_f32(vBlk, vsubq_f32(k10, vBlk), vGk);
+                k11 = vmlaq_f32(vBlk, vsubq_f32(k11, vBlk), vGk);
+            }
+
+            const float32x4_t d00 = vsubq_f32(k00, f00);
+            const float32x4_t d01 = vsubq_f32(k01, f01);
+            const float32x4_t d10 = vsubq_f32(k10, f10);
+            const float32x4_t d11 = vsubq_f32(k11, f11);
+            float32x4_t d2 = vmulq_f32(d00, d00);
+            d2 = vmlaq_f32(d2, d01, d01);
+            d2 = vmlaq_f32(d2, d10, d10);
+            d2 = vmlaq_f32(d2, d11, d11);
+
+            const float32x4_t u = vmulq_f32(vmulq_f32(d2, vQuarter), invLimitSq);
+            const float32x4_t t = vmaxq_f32(vZero, vsubq_f32(vOne, u));
+            float32x4_t wt = vmulq_f32(t, t);
+            wt = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(wt), validMask));
+
+            s00 = vmlaq_f32(s00, k00, wt);
+            s01 = vmlaq_f32(s01, k01, wt);
+            s10 = vmlaq_f32(s10, k10, wt);
+            s11 = vmlaq_f32(s11, k11, wt);
+            wSum = vaddq_f32(wSum, wt);
+        }
+
+        const float32x4_t invW = neonRecip(wSum);
+        const float32x4_t o00 = vaddq_f32(vminq_f32(vWht, vmaxq_f32(vZero, vmulq_f32(s00, invW))), vHalf);
+        const float32x4_t o01 = vaddq_f32(vminq_f32(vWht, vmaxq_f32(vZero, vmulq_f32(s01, invW))), vHalf);
+        const float32x4_t o10 = vaddq_f32(vminq_f32(vWht, vmaxq_f32(vZero, vmulq_f32(s10, invW))), vHalf);
+        const float32x4_t o11 = vaddq_f32(vminq_f32(vWht, vmaxq_f32(vZero, vmulq_f32(s11, invW))), vHalf);
+
+        uint16x4x2_t dst0;
+        dst0.val[0] = vmovn_u32(vcvtq_u32_f32(o00));
+        dst0.val[1] = vmovn_u32(vcvtq_u32_f32(o01));
+        vst2_u16(out0 + x, dst0);
+
+        uint16x4x2_t dst1;
+        dst1.val[0] = vmovn_u32(vcvtq_u32_f32(o10));
+        dst1.val[1] = vmovn_u32(vcvtq_u32_f32(o11));
+        vst2_u16(out1 + x, dst1);
+    }
+#endif
+
+    if (x < w) mergeScalarRange(x, w);
+}
+
+std::string stackRawFilesImpl(
+    const std::vector<std::string>& paths,
+    const std::string& outPath,
+    int w,
+    int h,
+    int cfa,
+    float blackLevel,
+    int whiteLevel,
+    int& outRefIdx
+) {
+    auto nowMs = []() -> int64_t {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+    };
+
+    const int m = static_cast<int>(paths.size());
+    if (m < 2 || m > 8) return "err: need 2..8 RAW frames";
+    if (w < 16 || h < 16 || (w & 1) != 0 || (h & 1) != 0) return "err: invalid RAW dimensions";
+    if (outPath.empty()) return "err: empty output path";
+
+    const uint64_t expectedBytes = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * sizeof(uint16_t);
+    for (int k = 0; k < m; ++k) {
+        FILE* fp = std::fopen(paths[k].c_str(), "rb");
+        if (fp == nullptr) return "err: open input failed";
+        std::fseek(fp, 0, SEEK_END);
+        const long sz = std::ftell(fp);
+        std::fclose(fp);
+        if (sz < 0 || static_cast<uint64_t>(sz) < expectedBytes) {
+            return "err: input RAW truncated";
+        }
+    }
+
+    const float blk = (blackLevel >= 0.0f) ? blackLevel : 0.0f;
+    const float wht = (whiteLevel > static_cast<int>(blk) + 16) ? static_cast<float>(whiteLevel) : 1023.0f;
+    const float dynRange = std::max(64.0f, wht - blk);
+    const float clipThresh = wht - 2.0f;
+
+    // Precompute sqrt-gamma LUT (uint16 -> uint8) so half-res green proxies have clean shadow contrast.
+    std::vector<uint8_t> lut(65536);
+    const float invRange = 1.0f / dynRange;
+    for (int v = 0; v < 65536; ++v) {
+        const float norm = clampFloat((static_cast<float>(v) - blk) * invRange, 0.0f, 1.0f);
+        lut[v] = static_cast<uint8_t>(clampInt(static_cast<int>(std::sqrt(norm) * 255.0f + 0.5f), 0, 255));
+    }
+
+    // Stage 1: Build half-res 8-bit green frames in parallel (3.1 MB each for 4080x3072).
+    const int64_t tRead0 = nowMs();
+    const int hw = w / 2;
+    const int hh = h / 2;
+    std::vector<std::vector<uint8_t>> halfGrey(static_cast<size_t>(m));
+    std::vector<double> meanLin(static_cast<size_t>(m), 0.0);
+    std::vector<uint8_t> readOk(static_cast<size_t>(m), 0);
+
+    auto buildHalf = [&](int k) {
+        FILE* fp = std::fopen(paths[k].c_str(), "rb");
+        if (fp == nullptr) return;
+        halfGrey[k].resize(static_cast<size_t>(hw) * static_cast<size_t>(hh));
+        constexpr int kReadRows = 64;
+        std::vector<uint16_t> buf(static_cast<size_t>(kReadRows) * static_cast<size_t>(w));
+        double linSum = 0.0;
+        int64_t linCnt = 0;
+        const bool antiDiagG = (cfa == 0 || cfa == 3);  // RGGB or BGGR
+        const bool mainDiagG = (cfa == 1 || cfa == 2);  // GRBG or GBRG
+        const uint16_t blkU = static_cast<uint16_t>(clampInt(static_cast<int>(blk), 0, 65535));
+        const uint16_t clipU = static_cast<uint16_t>(clampInt(static_cast<int>(clipThresh), 0, 65535));
+
+        for (int y0 = 0; y0 < h; y0 += kReadRows) {
+            const int rows = std::min(kReadRows, h - y0);
+            const size_t need = static_cast<size_t>(rows) * static_cast<size_t>(w);
+            if (std::fread(buf.data(), sizeof(uint16_t), need, fp) != need) {
+                std::fclose(fp);
+                return;
+            }
+            for (int r = 0; r < rows; r += 2) {
+                const uint16_t* r0 = buf.data() + static_cast<size_t>(r) * w;
+                const uint16_t* r1 = r0 + w;
+                uint8_t* dst = halfGrey[k].data() + static_cast<size_t>((y0 + r) / 2) * hw;
+                if (antiDiagG) {
+                    for (int hx = 0; hx < hw; ++hx) {
+                        const int x = hx * 2;
+                        const uint32_t g = (static_cast<uint32_t>(r0[x + 1]) + r1[x] + 1u) >> 1;
+                        dst[hx] = lut[g];
+                        if ((hx & 3) == 0 && g > blkU && g < clipU) {
+                            linSum += static_cast<double>(g) - blk;
+                            linCnt++;
+                        }
+                    }
+                } else if (mainDiagG) {
+                    for (int hx = 0; hx < hw; ++hx) {
+                        const int x = hx * 2;
+                        const uint32_t g = (static_cast<uint32_t>(r0[x]) + r1[x + 1] + 1u) >> 1;
+                        dst[hx] = lut[g];
+                        if ((hx & 3) == 0 && g > blkU && g < clipU) {
+                            linSum += static_cast<double>(g) - blk;
+                            linCnt++;
+                        }
+                    }
+                } else {
+                    for (int hx = 0; hx < hw; ++hx) {
+                        const int x = hx * 2;
+                        const uint32_t g = (static_cast<uint32_t>(r0[x]) + r0[x + 1] + r1[x] + r1[x + 1] + 2u) >> 2;
+                        dst[hx] = lut[g];
+                        if ((hx & 3) == 0 && g > blkU && g < clipU) {
+                            linSum += static_cast<double>(g) - blk;
+                            linCnt++;
+                        }
+                    }
+                }
+            }
+        }
+        std::fclose(fp);
+        meanLin[k] = (linCnt > 0) ? (linSum / static_cast<double>(linCnt)) : 0.0;
+        readOk[k] = 1;
+    };
+
+    {
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(m - 1));
+        for (int k = 1; k < m; ++k) workers.emplace_back(buildHalf, k);
+        buildHalf(0);
+        for (auto& th : workers) th.join();
+    }
+    for (int k = 0; k < m; ++k) {
+        if (!readOk[k]) return "err: read input failed";
+    }
+    const int64_t readMs = nowMs() - tRead0;
+
+    // Stage 2: Pick sharpest reference anchor and compute Bayer-locked (even) shifts in parallel.
+    const int64_t tAlign0 = nowMs();
+    std::vector<double> sharp(static_cast<size_t>(m), 0.0);
+    for (int k = 0; k < m; ++k) {
+        sharp[k] = centerSharpnessImpl(halfGrey[k].data(), hw, hh);
+    }
+    int refIdx = 0;
+    double bestSharp = sharp[0];
+    for (int k = 1; k < m; ++k) {
+        if (sharp[k] > bestSharp * 1.04) {
+            bestSharp = sharp[k];
+            refIdx = k;
+        }
+    }
+    outRefIdx = refIdx;
+
+    std::vector<int> dx(static_cast<size_t>(m), 0);
+    std::vector<int> dy(static_cast<size_t>(m), 0);
+    std::vector<float> gain(static_cast<size_t>(m), 1.0f);
+    for (int k = 0; k < m; ++k) {
+        if (k == refIdx) continue;
+        if (meanLin[refIdx] > 4.0 && meanLin[k] > 4.0) {
+            const float g = static_cast<float>(meanLin[refIdx] / meanLin[k]);
+            if (g >= 0.80f && g <= 1.25f) {
+                gain[k] = (std::fabs(g - 1.0f) < 0.015f) ? 1.0f : g;
+            } else {
+                gain[k] = clampFloat(g, 0.70f, 1.40f);
+            }
+        }
+    }
+
+    auto alignFrame = [&](int k) {
+        int hdx = 0;
+        int hdy = 0;
+        alignGreyImpl(halfGrey[refIdx].data(), halfGrey[k].data(), hw, hh, hdx, hdy);
+        if (std::fabs(gain[k] - 1.0f) < 0.08f) {
+            refineHalfShiftSad(halfGrey[refIdx].data(), halfGrey[k].data(), hw, hh, hdx, hdy);
+        }
+        // Multiply by 2 to lock Bayer CFA phase (even dx and even dy).
+        dx[k] = hdx * 2;
+        dy[k] = hdy * 2;
+    };
+
+    {
+        std::vector<std::thread> workers;
+        for (int k = 0; k < m; ++k) {
+            if (k != refIdx) workers.emplace_back(alignFrame, k);
+        }
+        for (auto& th : workers) th.join();
+    }
+    // Release half-res proxies before allocating strip merge buffers (keeps peak RAM < 16 MB).
+    halfGrey.clear();
+    halfGrey.shrink_to_fit();
+    const int64_t alignMs = nowMs() - tAlign0;
+
+    // Stage 3: Calibrate sensor noise floor and stream 128-row Bayer strips to output.
+    const int64_t tMerge0 = nowMs();
+    std::vector<FILE*> inFps(static_cast<size_t>(m), nullptr);
+    FILE* outFp = nullptr;
+    struct MultiCloser {
+        std::vector<FILE*>& ins;
+        FILE*& out;
+        ~MultiCloser() {
+            for (FILE* f : ins) if (f != nullptr) std::fclose(f);
+            if (out != nullptr) std::fclose(out);
+        }
+    } closer{inFps, outFp};
+
+    for (int k = 0; k < m; ++k) {
+        inFps[k] = std::fopen(paths[k].c_str(), "rb");
+        if (inFps[k] == nullptr) return "err: reopen input failed";
+    }
+    outFp = std::fopen(outPath.c_str(), "wb");
+    if (outFp == nullptr) return "err: open output failed";
+
+    // Estimate read-noise sigma from the 40th percentile of aligned diffs on a 32-row middle band.
+    float sigmaEst = 0.012f * dynRange;
+    {
+        const int calIdx = (refIdx == 0) ? 1 : 0;
+        const int midY = ((h / 2) & ~1);
+        const int calRows = std::min(32, h - midY);
+        const int sy = midY + dy[calIdx];
+        if (calRows >= 4 && sy >= 0 && sy + calRows <= h) {
+            std::vector<uint16_t> bRef(static_cast<size_t>(calRows) * w);
+            std::vector<uint16_t> bCmp(static_cast<size_t>(calRows) * w);
+            readRawRows(inFps[refIdx], w, midY, calRows, bRef.data());
+            readRawRows(inFps[calIdx], w, sy, calRows, bCmp.data());
+            std::vector<float> diffs;
+            diffs.reserve(4096);
+            const int xStart = std::max(0, -dx[calIdx]);
+            const int xEnd = std::min(w, w - dx[calIdx]);
+            const int xStep = std::max(2, ((xEnd - xStart) / 256) & ~1);
+            const float lowCut = blk + 0.35f * dynRange;
+            const float gk = gain[calIdx];
+            for (int r = 0; r < calRows; r += 2) {
+                const uint16_t* p0 = bRef.data() + static_cast<size_t>(r) * w;
+                const uint16_t* p1 = bCmp.data() + static_cast<size_t>(r) * w;
+                for (int x = xStart; x < xEnd; x += xStep) {
+                    const float v0 = static_cast<float>(p0[x]);
+                    const float vkRaw = static_cast<float>(p1[x + dx[calIdx]]);
+                    if (v0 < lowCut && vkRaw < clipThresh) {
+                        const float vk = (gk == 1.0f) ? vkRaw : (blk + (vkRaw - blk) * gk);
+                        diffs.push_back(std::fabs(vk - v0));
+                    }
+                }
+            }
+            if (diffs.size() >= 64) {
+                const size_t idx40 = (diffs.size() * 40) / 100;
+                std::nth_element(diffs.begin(), diffs.begin() + idx40, diffs.end());
+                // For N(0, 2*sigma^2), P(|X| <= 0.7416*sigma) = 0.40.
+                sigmaEst = clampFloat(diffs[idx40] / 0.7416f, 0.004f * dynRange, 0.055f * dynRange);
+            }
+        }
+    }
+    const float sigmaSq = sigmaEst * sigmaEst;
+    const float shotSlope = std::max(dynRange / 2500.0f, sigmaEst * 0.18f);
+
+    int commonX0 = 0;
+    int commonX1 = w;
+    for (int k = 0; k < m; ++k) {
+        if (k == refIdx) continue;
+        commonX0 = std::max(commonX0, std::max(0, -dx[k]));
+        commonX1 = std::min(commonX1, std::min(w, w - dx[k]));
+    }
+    commonX0 = (commonX0 + 1) & ~1;
+    commonX1 = commonX1 & ~1;
+
+    constexpr int kStripRows = 128;  // Always even
+    std::vector<std::vector<uint16_t>> strips(static_cast<size_t>(m));
+    for (int k = 0; k < m; ++k) {
+        strips[k].resize(static_cast<size_t>(kStripRows) * static_cast<size_t>(w));
+    }
+    std::vector<uint16_t> outStrip(static_cast<size_t>(kStripRows) * static_cast<size_t>(w));
+
+    const unsigned hwThreads = std::thread::hardware_concurrency();
+    const int numThreads = static_cast<int>(std::min(4u, std::max(1u, hwThreads)));
+
+    for (int y0 = 0; y0 < h; y0 += kStripRows) {
+        const int rows = std::min(kStripRows, h - y0);
+        readRawRows(inFps[refIdx], w, y0, rows, strips[refIdx].data());
+
+        std::vector<int> validStart(static_cast<size_t>(m), 0);
+        std::vector<int> validEnd(static_cast<size_t>(m), rows);
+        for (int k = 0; k < m; ++k) {
+            if (k == refIdx) continue;
+            const int sy0 = y0 + dy[k];
+            const int rStart = std::max(0, -sy0);
+            const int rEnd = std::min(rows, h - sy0);
+            validStart[k] = rStart;
+            validEnd[k] = rEnd;
+            if (rEnd > rStart) {
+                readRawRows(
+                    inFps[k], w, sy0 + rStart, rEnd - rStart,
+                    strips[k].data() + static_cast<size_t>(rStart) * w
+                );
+            }
+        }
+
+        const int rowPairs = rows / 2;
+        auto workPairs = [&](int pStart, int pEnd) {
+            const uint16_t* r0Ptrs[8];
+            const uint16_t* r1Ptrs[8];
+            uint8_t rValid[8];
+            for (int p = pStart; p < pEnd; ++p) {
+                const int r = p * 2;
+                for (int k = 0; k < m; ++k) {
+                    const bool ok = (k == refIdx) || (r >= validStart[k] && (r + 1) < validEnd[k]);
+                    rValid[k] = ok ? 1 : 0;
+                    r0Ptrs[k] = ok ? (strips[k].data() + static_cast<size_t>(r) * w) : nullptr;
+                    r1Ptrs[k] = ok ? (strips[k].data() + static_cast<size_t>(r + 1) * w) : nullptr;
+                }
+                mergeBayerRowPair(
+                    r0Ptrs, r1Ptrs, rValid, dx.data(), gain.data(),
+                    m, refIdx, w, commonX0, commonX1,
+                    blk, wht, clipThresh, sigmaSq, shotSlope,
+                    outStrip.data() + static_cast<size_t>(r) * w,
+                    outStrip.data() + static_cast<size_t>(r + 1) * w
+                );
+            }
+        };
+
+        if (numThreads <= 1 || rowPairs < 8) {
+            workPairs(0, rowPairs);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(static_cast<size_t>(numThreads - 1));
+            for (int t = 1; t < numThreads; ++t) {
+                const int ps = (rowPairs * t) / numThreads;
+                const int pe = (rowPairs * (t + 1)) / numThreads;
+                workers.emplace_back(workPairs, ps, pe);
+            }
+            workPairs(0, rowPairs / numThreads);
+            for (auto& th : workers) th.join();
+        }
+
+        const size_t writeCount = static_cast<size_t>(rows) * static_cast<size_t>(w);
+        if (std::fwrite(outStrip.data(), sizeof(uint16_t), writeCount, outFp) != writeCount) {
+            return "err: write output failed";
+        }
+    }
+
+    if (std::fflush(outFp) != 0 || std::ferror(outFp) != 0) {
+        return "err: flush output failed";
+    }
+    const int64_t mergeMs = nowMs() - tMerge0;
+
+    std::string shiftStr;
+    for (int k = 0; k < m; ++k) {
+        if (k > 0) shiftStr += ",";
+        char sb[32];
+        std::snprintf(sb, sizeof(sb), "(%+d,%+d)", dx[k], dy[k]);
+        shiftStr += sb;
+    }
+    char summary[256];
+    std::snprintf(
+        summary, sizeof(summary),
+        "ok|ref=%d|sig=%.1f|read=%lldms align=%lldms merge=%lldms|shifts=%s",
+        refIdx, sigmaEst,
+        static_cast<long long>(readMs),
+        static_cast<long long>(alignMs),
+        static_cast<long long>(mergeMs),
+        shiftStr.c_str()
+    );
+    return std::string(summary);
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -1639,4 +2268,54 @@ Java_app_steady_NativeCore_nativeProbeDng(
 
     env->ReleaseStringUTFChars(pathStr, path);
     return env->NewStringUTF(out.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_app_steady_NativeCore_nativeStackRawFiles(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jobjectArray pathsArr,
+    jstring outPathStr,
+    jint w,
+    jint h,
+    jint cfa,
+    jfloat blackLevel,
+    jint whiteLevel,
+    jintArray outRefIdxArr
+) {
+    if (pathsArr == nullptr || outPathStr == nullptr) {
+        return env->NewStringUTF("err: null args");
+    }
+    const jsize m = env->GetArrayLength(pathsArr);
+    if (m < 2 || m > 8) {
+        return env->NewStringUTF("err: bad frame count");
+    }
+
+    std::vector<std::string> paths;
+    paths.reserve(static_cast<size_t>(m));
+    for (jsize k = 0; k < m; ++k) {
+        jstring s = static_cast<jstring>(env->GetObjectArrayElement(pathsArr, k));
+        if (s == nullptr) return env->NewStringUTF("err: null input path");
+        const char* cs = env->GetStringUTFChars(s, nullptr);
+        if (cs == nullptr) {
+            env->DeleteLocalRef(s);
+            return env->NewStringUTF("err: utf chars");
+        }
+        paths.emplace_back(cs);
+        env->ReleaseStringUTFChars(s, cs);
+        env->DeleteLocalRef(s);
+    }
+
+    const char* outCs = env->GetStringUTFChars(outPathStr, nullptr);
+    if (outCs == nullptr) return env->NewStringUTF("err: out utf chars");
+    std::string outPath(outCs);
+    env->ReleaseStringUTFChars(outPathStr, outCs);
+
+    int refIdx = 0;
+    const std::string res = stackRawFilesImpl(paths, outPath, w, h, cfa, blackLevel, whiteLevel, refIdx);
+    if (outRefIdxArr != nullptr && env->GetArrayLength(outRefIdxArr) >= 1) {
+        jint idxVal = static_cast<jint>(refIdx);
+        env->SetIntArrayRegion(outRefIdxArr, 0, 1, &idxVal);
+    }
+    return env->NewStringUTF(res.c_str());
 }

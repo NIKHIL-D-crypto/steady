@@ -54,6 +54,10 @@ object NativeCore {
         w: Int, ph: Int, yOffset: Int, outRows: Int, weights: FloatArray, out: IntArray
     )
     private external fun nativeProbeDng(path: String): String
+    private external fun nativeStackRawFiles(
+        paths: Array<String>, outPath: String, w: Int, h: Int,
+        cfa: Int, blackLevel: Float, whiteLevel: Int, outRefIdx: IntArray
+    ): String
 
     fun argbToGrey(argb: IntArray, out: ByteArray, outOffset: Int, count: Int = argb.size): Boolean {
         if (!available || count <= 0 || count > argb.size || outOffset < 0 || outOffset > out.size - count) {
@@ -158,10 +162,31 @@ object NativeCore {
         }.getOrNull()
     }
 
+    data class RawStackResult(val ok: Boolean, val refIdx: Int, val profile: String, val error: String?)
+
     fun probeDng(path: String): String {
         if (!available) return "native unavailable"
         if (path.isBlank()) return "err: empty path"
         return runCatching { nativeProbeDng(path) }.getOrElse { "err: ${it.message ?: it.javaClass.simpleName}" }
+    }
+
+    fun stackRawFiles(
+        paths: Array<String>, outPath: String, w: Int, h: Int,
+        cfa: Int, blackLevel: Float, whiteLevel: Int
+    ): RawStackResult {
+        if (!available) return RawStackResult(false, 0, "", "native library unavailable")
+        if (paths.size < 2 || outPath.isBlank() || w < 16 || h < 16) {
+            return RawStackResult(false, 0, "", "invalid RAW stack arguments")
+        }
+        val refOut = IntArray(1)
+        val raw = runCatching {
+            nativeStackRawFiles(paths, outPath, w, h, cfa, blackLevel, whiteLevel, refOut)
+        }.getOrElse { "err: ${it.message ?: it.javaClass.simpleName}" }
+        return if (raw.startsWith("ok|")) {
+            RawStackResult(true, refOut[0].coerceIn(0, paths.lastIndex), raw.removePrefix("ok|"), null)
+        } else {
+            RawStackResult(false, 0, "", raw)
+        }
     }
 
     // Exercises 2 full 8-pixel NEON lanes plus a 1-pixel scalar tail against Kotlin luma math.
