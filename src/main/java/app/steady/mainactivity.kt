@@ -1515,7 +1515,7 @@ class MainActivity : ComponentActivity() {
             "lenses=${main.physicalCameraIds.size}, zoom=${zoom?.minZoomRatio}-${zoom?.maxZoomRatio}x\n" +
             "JPEG top4: $topJpegs\n" +
             "Sizes: RAW=${maxRaw ?: "-"}, JPEG_R=${maxJpegR ?: "-"}, hiResJPEG=${maxHiResJpeg ?: "-"}, hiResRAW=${maxHiResRaw ?: "-"}, shutter=$shutter\n" +
-            graphicsReport()
+            graphicsReport() + "\n" + NativeCore.report()
     } catch (e: Exception) {
         "Capabilities: unreadable (${e.message})"
     }
