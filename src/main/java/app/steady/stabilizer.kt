@@ -14,6 +14,8 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.GLES30
+import android.opengl.GLES31
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -50,16 +52,18 @@ private const val STILL_HOLD_NS = 600_000_000L // 600 ms of physical stillness b
 // subject moving through a few tiles is outvoted by the still background. The tiles also give roll (turning about the
 // lens): tiles further right move up/down by more when the picture turns.
 class ShiftEstimator(private val w: Int, private val h: Int) {
-    private val gx = if (w >= h) 4 else 3 // tiles across and down
-    private val gy = if (w >= h) 3 else 4
-    private val tw = w / gx
-    private val th = h / gy
+    internal val gx = if (w >= h) 4 else 3 // tiles across and down
+    internal val gy = if (w >= h) 3 else 4
+    internal val tw = w / gx
+    internal val th = h / gy
     private val tiles = gx * gy
     // Per tile: brightness differences along its columns (to find sideways movement) and along its rows (up/down).
     private var colP = Array(tiles) { FloatArray(tw - 1) }
     private var rowP = Array(tiles) { FloatArray(th - 1) }
     private var prevColP = Array(tiles) { FloatArray(tw - 1) }
     private var prevRowP = Array(tiles) { FloatArray(th - 1) }
+    private val cpuColSum = IntArray(gy * w)
+    private val cpuRowSum = IntArray(gx * h)
     private val tileX = FloatArray(tiles) { (it % gx * tw + tw / 2f) - w / 2f } // tile centres, from the picture centre
     private val tileY = FloatArray(tiles) { (it / gx * th + th / 2f) - h / 2f } // (y up, like the rows)
     private val dxs = FloatArray(tiles)
@@ -72,21 +76,30 @@ class ShiftEstimator(private val w: Int, private val h: Int) {
         hasPrev = false
     }
 
-    // rgba holds w*h pixels, bottom row first. out[0] = movement to the right, out[1] = movement up, in pixels;
-    // out[2] = roll, anticlockwise, in radians.
-    fun estimate(rgba: ByteBuffer, out: FloatArray) {
-        out[0] = 0f
-        out[1] = 0f
-        out[2] = 0f
-        val colSum = IntArray(gy * w) // for each row of tiles: each column added up
-        val rowSum = IntArray(gx * h) // for each column of tiles: each row added up
+    internal fun computeSums(rgba: ByteBuffer, colOut: IntArray, rowOut: IntArray) {
+        colOut.fill(0)
+        rowOut.fill(0)
         for (y in 0 until gy * th) {
             for (x in 0 until gx * tw) {
                 val v = rgba.get((y * w + x) * 4).toInt() and 0xFF
-                colSum[(y / th) * w + x] += v
-                rowSum[(x / tw) * h + y] += v
+                colOut[(y / th) * w + x] += v
+                rowOut[(x / tw) * h + y] += v
             }
         }
+    }
+
+    // rgba holds w*h pixels, bottom row first. out[0] = movement to the right, out[1] = movement up, in pixels;
+    // out[2] = roll, anticlockwise, in radians.
+    fun estimate(rgba: ByteBuffer, out: FloatArray) {
+        computeSums(rgba, cpuColSum, cpuRowSum)
+        estimateFromSums(cpuColSum, cpuRowSum, out)
+    }
+
+    // Same motion estimate driven directly from pre-summed tile profiles (computed on GPU or CPU).
+    internal fun estimateFromSums(colSum: IntArray, rowSum: IntArray, out: FloatArray) {
+        out[0] = 0f
+        out[1] = 0f
+        out[2] = 0f
         // Differences between neighbours keep the edges and drop overall brightness, so exposure changes matter less.
         // Scaled up to what a whole picture would add up to, so the "enough detail" test in shift() fits a tile.
         val scaleCol = h.toFloat() / th
@@ -303,6 +316,23 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
     private var current: SurfaceTexture? = null
     private val outs = ArrayList<Out>()
 
+    // OpenGL ES 3.1+ compute shader state for on-GPU tile profile summation (replaces full RGBA glReadPixels).
+    private var computeReady = false
+    private var computeVerified = false
+    private var computeStatus = "cpu(init)"
+    private var profileProgram = 0
+    private var profileWLoc = -1
+    private var profileHLoc = -1
+    private var profileGxLoc = -1
+    private var profileGyLoc = -1
+    private var profileTwLoc = -1
+    private var profileThLoc = -1
+    private var profileSsbo = 0
+    private var colSumBuf = IntArray(0)
+    private var rowSumBuf = IntArray(0)
+    private var verifyColBuf = IntArray(0)
+    private var verifyRowBuf = IntArray(0)
+
     // The tiny grey copy of each frame that the movement is measured on.
     private var fbo = 0
     private var analysisTex = 0
@@ -428,6 +458,74 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         }
     }
 
+    // Dispatches the GLES 3.1 compute shader to sum tile columns & rows on-GPU (~5.6 KB readback vs ~170 KB RGBA).
+    private fun readProfilesGpu(est: ShiftEstimator): Boolean {
+        val colCount = colSumBuf.size
+        val rowCount = rowSumBuf.size
+        val total = colCount + rowCount
+        if (profileSsbo == 0 || total <= 0) return false
+        GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
+        GLES20.glUseProgram(profileProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, analysisTex)
+        GLES20.glUniform1i(profileWLoc, smallW)
+        GLES20.glUniform1i(profileHLoc, smallH)
+        GLES20.glUniform1i(profileGxLoc, est.gx)
+        GLES20.glUniform1i(profileGyLoc, est.gy)
+        GLES20.glUniform1i(profileTwLoc, est.tw)
+        GLES20.glUniform1i(profileThLoc, est.th)
+        GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, profileSsbo)
+        GLES31.glDispatchCompute((total + 63) / 64, 1, 1)
+        GLES31.glMemoryBarrier(GLES31.GL_BUFFER_UPDATE_BARRIER_BIT)
+        GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, profileSsbo)
+        val mapped = GLES30.glMapBufferRange(
+            GLES31.GL_SHADER_STORAGE_BUFFER, 0, total * 4, GLES30.GL_MAP_READ_BIT
+        ) as? ByteBuffer
+        val ok = if (mapped != null) {
+            val ints = mapped.order(ByteOrder.nativeOrder()).asIntBuffer()
+            ints.get(colSumBuf, 0, colCount)
+            ints.get(rowSumBuf, 0, rowCount)
+            GLES30.glUnmapBuffer(GLES31.GL_SHADER_STORAGE_BUFFER)
+            true
+        } else {
+            false
+        }
+        GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        return ok
+    }
+
+    // One-time parity check on the first non-black frame: confirms GPU profile sums match CPU glReadPixels.
+    private fun verifyComputeOnce(est: ShiftEstimator): Boolean {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        readBuf.clear()
+        GLES20.glReadPixels(0, 0, smallW, smallH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuf)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        est.computeSums(readBuf, verifyColBuf, verifyRowBuf)
+        var maxDiff = 0
+        var maxVal = 0
+        for (i in colSumBuf.indices) {
+            val d = abs(colSumBuf[i] - verifyColBuf[i])
+            if (d > maxDiff) maxDiff = d
+            if (verifyColBuf[i] > maxVal) maxVal = verifyColBuf[i]
+        }
+        for (i in rowSumBuf.indices) {
+            val d = abs(rowSumBuf[i] - verifyRowBuf[i])
+            if (d > maxDiff) maxDiff = d
+            if (verifyRowBuf[i] > maxVal) maxVal = verifyRowBuf[i]
+        }
+        if (maxDiff > 2) {
+            computeReady = false
+            computeStatus = "cpu(mismatch:$maxDiff)"
+            return false
+        }
+        if (maxVal > 0) {
+            computeVerified = true
+            computeStatus = "gpu(ok)"
+        }
+        return true
+    }
+
     // Measures how far the picture jumped since the last frame, and slides it back by most of that jump. The slide
     // then relaxes towards zero, so slow, deliberate movement still gets through and only quick shake is cancelled.
     private fun follow(o: Out, frameNs: Long, z: Float) {
@@ -454,10 +552,30 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
             GLES20.glUniformMatrix4fv(greyMat, 1, false, outMatrix, 0)
             GLES20.glUniform2f(greyStep, 1f / (4 * smallW), 1f / (4 * smallH))
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-            readBuf.clear()
-            GLES20.glReadPixels(0, 0, smallW, smallH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuf)
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-            est.estimate(readBuf, motion)
+
+            if (computeReady && profileSsbo != 0) {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                if (readProfilesGpu(est)) {
+                    if (!computeVerified && !verifyComputeOnce(est)) {
+                        est.estimateFromSums(verifyColBuf, verifyRowBuf, motion)
+                    } else {
+                        est.estimateFromSums(colSumBuf, rowSumBuf, motion)
+                    }
+                } else {
+                    computeReady = false
+                    computeStatus = "cpu(mapfail)"
+                    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+                    readBuf.clear()
+                    GLES20.glReadPixels(0, 0, smallW, smallH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuf)
+                    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                    est.estimate(readBuf, motion)
+                }
+            } else {
+                readBuf.clear()
+                GLES20.glReadPixels(0, 0, smallW, smallH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuf)
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                est.estimate(readBuf, motion)
+            }
         }
 
         val dt = if (lastFrameNs == 0L) 0.033 else ((frameNs - lastFrameNs) * 1e-9).coerceIn(0.001, 0.2)
@@ -507,8 +625,17 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         if (now - windowStartNs >= 1_000_000_000L) {
             val fps = frames * 1e9 / (now - windowStartNs)
             if (!released) onMetrics(
-                "Steady stage: %.0f fps%s | shake %+.1f,%+.1f | slide %+.1f%%,%+.1f%% | roll %+.2f°"
-                    .format(fps, if (enabled && isStill) " [STILL]" else "", motion[0], motion[1], fixS * 100, fixT * 100, Math.toDegrees(fixR.toDouble()))
+                "Steady stage: %.0f fps%s | shake %+.1f,%+.1f | slide %+.1f%%,%+.1f%% | roll %+.2f° | compute=%s"
+                    .format(
+                        fps,
+                        if (enabled && isStill) " [STILL]" else "",
+                        motion[0],
+                        motion[1],
+                        fixS * 100,
+                        fixT * 100,
+                        Math.toDegrees(fixR.toDouble()),
+                        computeStatus
+                    )
             )
             frames = 0
             windowStartNs = now
@@ -519,6 +646,12 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         if (fbo != 0) { // a rebuild after the phone was turned: drop the old buffer
             GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
             GLES20.glDeleteTextures(1, intArrayOf(analysisTex), 0)
+            fbo = 0
+            analysisTex = 0
+        }
+        if (profileSsbo != 0) {
+            GLES20.glDeleteBuffers(1, intArrayOf(profileSsbo), 0)
+            profileSsbo = 0
         }
         fixS = 0f
         fixT = 0f
@@ -537,6 +670,8 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         )
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glGenFramebuffers(1, ids, 0)
         fbo = ids[0]
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
@@ -547,7 +682,97 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         check(complete) { "measurement buffer is incomplete" }
         readBuf = ByteBuffer.allocateDirect(smallW * smallH * 4)
-        estimator = ShiftEstimator(smallW, smallH)
+        val est = ShiftEstimator(smallW, smallH)
+        estimator = est
+        colSumBuf = IntArray(est.gy * smallW)
+        rowSumBuf = IntArray(est.gx * smallH)
+        verifyColBuf = IntArray(est.gy * smallW)
+        verifyRowBuf = IntArray(est.gx * smallH)
+        computeVerified = false
+        if (computeReady) {
+            val totalBytes = (colSumBuf.size + rowSumBuf.size) * 4
+            GLES20.glGenBuffers(1, ids, 0)
+            profileSsbo = ids[0]
+            GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, profileSsbo)
+            GLES31.glBufferData(GLES31.GL_SHADER_STORAGE_BUFFER, totalBytes, null, GLES30.GL_DYNAMIC_READ)
+            GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, 0)
+            computeStatus = "gpu(init)"
+        }
+    }
+
+    private fun tryInitEs3Context(): Boolean {
+        val es3Attribs = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+            EGLExt.EGL_RECORDABLE_ANDROID, EGL14.EGL_TRUE, // video encoders need this kind of surface
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT,
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val count = IntArray(1)
+        if (!EGL14.eglChooseConfig(display, es3Attribs, 0, configs, 0, 1, count, 0) || count[0] <= 0) {
+            return false
+        }
+        val cfg = configs[0] ?: return false
+        val ctx = EGL14.eglCreateContext(
+            display, cfg, EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0
+        )
+        if (ctx == EGL14.EGL_NO_CONTEXT) return false
+        val pb = EGL14.eglCreatePbufferSurface(
+            display, cfg, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0
+        )
+        if (pb == EGL14.EGL_NO_SURFACE || !EGL14.eglMakeCurrent(display, pb, pb, ctx)) {
+            if (pb != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, pb)
+            EGL14.eglDestroyContext(display, ctx)
+            return false
+        }
+        config = cfg
+        context = ctx
+        pbuffer = pb
+        return true
+    }
+
+    private fun tryInitComputeShader() {
+        val ver = IntArray(2)
+        GLES31.glGetIntegerv(GLES31.GL_MAJOR_VERSION, ver, 0)
+        GLES31.glGetIntegerv(GLES31.GL_MINOR_VERSION, ver, 1)
+        if (ver[0] < 3 || (ver[0] == 3 && ver[1] < 1)) {
+            computeReady = false
+            computeStatus = "cpu(es${ver[0]}.${ver[1]})"
+            return
+        }
+        var cs = 0
+        var prog = 0
+        try {
+            cs = GLES31.glCreateShader(GLES31.GL_COMPUTE_SHADER)
+            GLES31.glShaderSource(cs, PROFILE_COMPUTE)
+            GLES31.glCompileShader(cs)
+            val ok = IntArray(1)
+            GLES31.glGetShaderiv(cs, GLES31.GL_COMPILE_STATUS, ok, 0)
+            check(ok[0] != 0) { "compile" }
+            prog = GLES31.glCreateProgram()
+            GLES31.glAttachShader(prog, cs)
+            GLES31.glLinkProgram(prog)
+            GLES31.glGetProgramiv(prog, GLES31.GL_LINK_STATUS, ok, 0)
+            check(ok[0] != 0) { "link" }
+            GLES31.glDeleteShader(cs)
+            cs = 0
+            profileProgram = prog
+            profileWLoc = GLES20.glGetUniformLocation(prog, "uW")
+            profileHLoc = GLES20.glGetUniformLocation(prog, "uH")
+            profileGxLoc = GLES20.glGetUniformLocation(prog, "uGx")
+            profileGyLoc = GLES20.glGetUniformLocation(prog, "uGy")
+            profileTwLoc = GLES20.glGetUniformLocation(prog, "uTw")
+            profileThLoc = GLES20.glGetUniformLocation(prog, "uTh")
+            computeReady = true
+            computeStatus = "gpu(init)"
+        } catch (_: Throwable) {
+            if (cs != 0) GLES31.glDeleteShader(cs)
+            if (prog != 0) GLES31.glDeleteProgram(prog)
+            profileProgram = 0
+            computeReady = false
+            computeStatus = "cpu(shader)"
+        }
     }
 
     private fun ensureGl() {
@@ -555,24 +780,31 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val version = IntArray(2)
         check(EGL14.eglInitialize(display, version, 0, version, 1)) { "eglInitialize failed" }
-        val attribs = intArrayOf(
-            EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            EGLExt.EGL_RECORDABLE_ANDROID, EGL14.EGL_TRUE, // video encoders need this kind of surface
-            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT,
-            EGL14.EGL_NONE
-        )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val count = IntArray(1)
-        check(EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, count, 0) && count[0] > 0) { "no EGL config" }
-        config = configs[0]
-        context = EGL14.eglCreateContext(
-            display, config, EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0
-        )
-        pbuffer = EGL14.eglCreatePbufferSurface(
-            display, config, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0
-        )
-        check(EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)) { "eglMakeCurrent failed" }
+        val isEs3 = tryInitEs3Context()
+        if (!isEs3) {
+            val attribs = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGLExt.EGL_RECORDABLE_ANDROID, EGL14.EGL_TRUE, // video encoders need this kind of surface
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT,
+                EGL14.EGL_NONE
+            )
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val count = IntArray(1)
+            check(EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, count, 0) && count[0] > 0) { "no EGL config" }
+            config = configs[0]
+            context = EGL14.eglCreateContext(
+                display, config, EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0
+            )
+            pbuffer = EGL14.eglCreatePbufferSurface(
+                display, config, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0
+            )
+            check(EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)) { "eglMakeCurrent failed" }
+            computeReady = false
+            computeStatus = "cpu(es2)"
+        } else {
+            tryInitComputeShader()
+        }
 
         val tex = IntArray(1)
         GLES20.glGenTextures(1, tex, 0)
@@ -597,12 +829,16 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
     }
 
     private fun link(vertex: String, fragment: String): Int {
+        val vs = compile(GLES20.GL_VERTEX_SHADER, vertex)
+        val fs = compile(GLES20.GL_FRAGMENT_SHADER, fragment)
         val program = GLES20.glCreateProgram()
-        GLES20.glAttachShader(program, compile(GLES20.GL_VERTEX_SHADER, vertex))
-        GLES20.glAttachShader(program, compile(GLES20.GL_FRAGMENT_SHADER, fragment))
+        GLES20.glAttachShader(program, vs)
+        GLES20.glAttachShader(program, fs)
         GLES20.glLinkProgram(program)
         val linked = IntArray(1)
         GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linked, 0)
+        GLES20.glDeleteShader(vs)
+        GLES20.glDeleteShader(fs)
         check(linked[0] != 0) { "shader link: " + GLES20.glGetProgramInfoLog(program) }
         return program
     }
@@ -623,10 +859,33 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
             sensors?.unregisterListener(accelListener)
             current?.setOnFrameAvailableListener(null)
             if (display != EGL14.EGL_NO_DISPLAY) {
-                if (fbo != 0 && EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)) {
-                    GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
-                    GLES20.glDeleteTextures(1, intArrayOf(analysisTex), 0)
-                    fbo = 0
+                if (EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)) {
+                    if (profileSsbo != 0) {
+                        GLES20.glDeleteBuffers(1, intArrayOf(profileSsbo), 0)
+                        profileSsbo = 0
+                    }
+                    if (profileProgram != 0) {
+                        GLES20.glDeleteProgram(profileProgram)
+                        profileProgram = 0
+                    }
+                    if (mainProgram != 0) {
+                        GLES20.glDeleteProgram(mainProgram)
+                        mainProgram = 0
+                    }
+                    if (greyProgram != 0) {
+                        GLES20.glDeleteProgram(greyProgram)
+                        greyProgram = 0
+                    }
+                    if (fbo != 0) {
+                        GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
+                        GLES20.glDeleteTextures(1, intArrayOf(analysisTex), 0)
+                        fbo = 0
+                        analysisTex = 0
+                    }
+                    if (texId != 0) {
+                        GLES20.glDeleteTextures(1, intArrayOf(texId), 0)
+                        texId = 0
+                    }
                 }
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                 outs.forEach {
@@ -726,6 +985,56 @@ void main() {
     }
     float g = sum / 16.0;
     gl_FragColor = vec4(g, g, g, 1.0);
+}
+"""
+        // GLES 3.1 compute shader: sums tile columns and rows directly from the analysis FBO texture
+        // without atomics, shrinking per-frame CPU readback from ~170 KB RGBA to ~5.6 KB of ints.
+        const val PROFILE_COMPUTE = """#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x = 64) in;
+layout(binding = 0) uniform highp sampler2D uTex;
+layout(std430, binding = 0) writeonly buffer Profiles {
+    int sums[];
+};
+uniform int uW;
+uniform int uH;
+uniform int uGx;
+uniform int uGy;
+uniform int uTw;
+uniform int uTh;
+void main() {
+    int id = int(gl_GlobalInvocationID.x);
+    int colCount = uGy * uW;
+    int rowCount = uGx * uH;
+    if (id < colCount) {
+        int ty = id / uW;
+        int x = id - ty * uW;
+        int s = 0;
+        if (x < uGx * uTw) {
+            int y0 = ty * uTh;
+            int y1 = y0 + uTh;
+            for (int y = y0; y < y1; y++) {
+                s += int(texelFetch(uTex, ivec2(x, y), 0).r * 255.0 + 0.5);
+            }
+        }
+        sums[id] = s;
+    } else {
+        int rId = id - colCount;
+        if (rId < rowCount) {
+            int tx = rId / uH;
+            int y = rId - tx * uH;
+            int s = 0;
+            if (y < uGy * uTh) {
+                int x0 = tx * uTw;
+                int x1 = x0 + uTw;
+                for (int x = x0; x < x1; x++) {
+                    s += int(texelFetch(uTex, ivec2(x, y), 0).r * 255.0 + 0.5);
+                }
+            }
+            sums[id] = s;
+        }
+    }
 }
 """
     }
