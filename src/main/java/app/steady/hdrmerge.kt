@@ -374,11 +374,15 @@ class HdrMerge(
 
     val shifts = Array(n) { IntArray(2) }
     private val fields = Array(n) { zeroField() }
+    var timing: String = ""
+        private set
 
     fun run(): String? {
         if (n < 2) return "Need at least two shots"
         if (sources.any { it.width != w || it.height != h }) return "The shots have different sizes"
+        val t0 = System.currentTimeMillis()
         val greys = sources.map { readGrey(it, w, h, strip) }
+        val tGrey = System.currentTimeMillis()
         progress(15)
         for (k in 1 until n) {
             val s = alignGrey(greys[0], greys[k], w, h)
@@ -386,9 +390,11 @@ class HdrMerge(
             shifts[k][1] = s[1]
             fields[k] = alignTiles(greys[0], greys[k], w, h, s[0], s[1])
         }
+        val tAlign = System.currentTimeMillis()
         progress(25)
         val low = Array(n) { FloatArray(lw * lh * 3) }
         buildLow(low)
+        val tLow = System.currentTimeMillis()
         progress(40)
 
         // Identify darker (-EV) and brighter (+EV) shots relative to shot 0 (0 EV) by average luma.
@@ -406,8 +412,11 @@ class HdrMerge(
         }
 
         val (wDark, wBright) = buildBlendMasks(low[0], darkIdx >= 0, brightIdx >= 0)
+        val tBlur = System.currentTimeMillis()
         progress(50)
         fuse(darkIdx, brightIdx, wDark, wBright)
+        val tFuse = System.currentTimeMillis()
+        timing = "Profile(native=${NativeCore.available}): grey=${tGrey - t0}ms align=${tAlign - tGrey}ms low=${tLow - tAlign}ms blur=${tBlur - tLow}ms fuse=${tFuse - tBlur}ms"
         progress(100)
         return null
     }
@@ -626,11 +635,15 @@ class BurstMerge(
     private val strip = 128
 
     val shifts = Array(n) { IntArray(2) }
+    var timing: String = ""
+        private set
 
     fun run(): String? {
         if (n < 2) return "Need at least two shots"
         if (sources.any { it.width != w || it.height != h }) return "The shots have different sizes"
+        val t0 = System.currentTimeMillis()
         val allGreys = sources.map { readGrey(it, w, h, strip) }
+        val tGrey = System.currentTimeMillis()
         progress(15)
 
         val scores = DoubleArray(n) { k -> centerSharpness(allGreys[k], w, h) }
@@ -648,6 +661,7 @@ class BurstMerge(
             shifts[kept[k]][1] = s[1]
             keptFields[k] = alignTiles(keptGreys[0], keptGreys[k], w, h, s[0], s[1])
         }
+        val tAlign = System.currentTimeMillis()
         progress(40)
 
         val weights = FloatArray(256) { d ->
@@ -683,6 +697,8 @@ class BurstMerge(
         } finally {
             pool.shutdown()
         }
+        val tMerge = System.currentTimeMillis()
+        timing = "Profile(native=${NativeCore.available}): grey=${tGrey - t0}ms align=${tAlign - tGrey}ms merge=${tMerge - tAlign}ms"
         progress(100)
         return null
     }
@@ -751,16 +767,22 @@ class SuperResMerge(
     private val strip = 128
 
     val shifts = Array(n) { IntArray(2) }
+    var timing: String = ""
+        private set
 
     fun run(): String? {
         if (n < 2) return "Need at least two shots"
         if (sources.any { it.width != w || it.height != h }) return "The shots have different sizes"
 
+        val t0 = System.currentTimeMillis()
+        var tGrey = t0
+        var tAlign = t0
         val pool = Executors.newFixedThreadPool(max(2, min(4, Runtime.getRuntime().availableProcessors())))
         try {
             // Decode greyscale thumbnails in parallel for fast sharpness scoring & alignment.
             val greyFutures = sources.map { src -> pool.submit(Callable { readGrey(src, w, h, strip) }) }
             val allGreys = greyFutures.map { it.get() }
+            tGrey = System.currentTimeMillis()
             progress(15)
 
             val scores = DoubleArray(n) { k -> centerSharpness(allGreys[k], w, h) }
@@ -791,6 +813,7 @@ class SuperResMerge(
                     s[0] == 0 && s[1] == 0
                 )
             }
+            tAlign = System.currentTimeMillis()
             progress(35)
 
             // Tight detail-preserving weights: denoise flat areas without smearing fine edges/texture.
@@ -825,6 +848,8 @@ class SuperResMerge(
         } finally {
             pool.shutdown()
         }
+        val tMerge = System.currentTimeMillis()
+        timing = "Profile(native=${NativeCore.available}): grey=${tGrey - t0}ms align=${tAlign - tGrey}ms merge=${tMerge - tAlign}ms"
         progress(100)
         return null
     }
