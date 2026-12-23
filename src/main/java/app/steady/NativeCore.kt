@@ -22,6 +22,37 @@ object NativeCore {
 
     private external fun nativeInfo(): String
     private external fun nativeArgbToGrey(argb: IntArray, out: ByteArray, outOffset: Int, count: Int)
+    private external fun nativeAccumulateLow(
+        argb: IntArray, w: Int, y0: Int, y1: Int, block: Int, lw: Int, low: FloatArray
+    )
+    private external fun nativeCenterSharpness(grey: ByteArray, w: Int, h: Int): Double
+    private external fun nativeAlignGrey(
+        refGrey: ByteArray, imgGrey: ByteArray, w: Int, h: Int, outShift: IntArray
+    )
+    private external fun nativeAlignTiles(
+        refGrey: ByteArray, imgGrey: ByteArray, w: Int, h: Int, gx: Int, gy: Int,
+        outDx: FloatArray, outDy: FloatArray
+    )
+    private external fun nativeWarpStrip(
+        raw: IntArray, w: Int, h: Int, s0: Int, s1: Int, y0: Int, y1: Int,
+        cols: Int, rows: Int, dx: FloatArray, dy: FloatArray, out: IntArray
+    )
+    private external fun nativeEdgeBlur(
+        wDark: FloatArray, wBright: FloatArray, guide: FloatArray,
+        bw: Int, bh: Int, radius: Int, passes: Int
+    )
+    private external fun nativeHdrFuseStrip(
+        px0: IntArray, pxDark: IntArray?, pxBright: IntArray?,
+        w: Int, h: Int, y0: Int, y1: Int, lw: Int, lh: Int,
+        wDark: FloatArray, wBright: FloatArray, darkLift: FloatArray, out: IntArray
+    )
+    private external fun nativeBurstMergeStrip(
+        frames: Array<IntArray>, count: Int, weights: FloatArray, out: IntArray
+    )
+    private external fun nativeSuperResStrip(
+        frames: Array<IntArray>, frameW: FloatArray,
+        w: Int, ph: Int, yOffset: Int, outRows: Int, weights: FloatArray, out: IntArray
+    )
 
     fun argbToGrey(argb: IntArray, out: ByteArray, outOffset: Int, count: Int = argb.size): Boolean {
         if (!available || count <= 0 || count > argb.size || outOffset < 0 || outOffset > out.size - count) {
@@ -31,6 +62,99 @@ object NativeCore {
             nativeArgbToGrey(argb, out, outOffset, count)
             true
         }.getOrDefault(false)
+    }
+
+    fun accumulateLow(
+        argb: IntArray, w: Int, y0: Int, y1: Int, block: Int, lw: Int, low: FloatArray
+    ): Boolean {
+        if (!available || w <= 0 || y1 <= y0 || block <= 0 || lw <= 0) return false
+        return runCatching {
+            nativeAccumulateLow(argb, w, y0, y1, block, lw, low)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun centerSharpness(grey: ByteArray, w: Int, h: Int): Double? {
+        if (!available || w < 5 || h < 5 || grey.size < w * h) return null
+        return runCatching { nativeCenterSharpness(grey, w, h) }.getOrNull()
+    }
+
+    fun alignGrey(refGrey: ByteArray, imgGrey: ByteArray, w: Int, h: Int): IntArray? {
+        if (!available || w <= 0 || h <= 0 || refGrey.size < w * h || imgGrey.size < w * h) return null
+        val out = IntArray(2)
+        return runCatching {
+            nativeAlignGrey(refGrey, imgGrey, w, h, out)
+            out
+        }.getOrNull()
+    }
+
+    fun alignTiles(
+        refGrey: ByteArray, imgGrey: ByteArray, w: Int, h: Int, gx: Int, gy: Int
+    ): Pair<FloatArray, FloatArray>? {
+        if (!available || w < 256 || h < 256 || refGrey.size < w * h || imgGrey.size < w * h) return null
+        val sdx = FloatArray(12)
+        val sdy = FloatArray(12)
+        return runCatching {
+            nativeAlignTiles(refGrey, imgGrey, w, h, gx, gy, sdx, sdy)
+            sdx to sdy
+        }.getOrNull()
+    }
+
+    fun warpStrip(
+        raw: IntArray, w: Int, h: Int, s0: Int, s1: Int, y0: Int, y1: Int,
+        cols: Int, rows: Int, dx: FloatArray, dy: FloatArray
+    ): IntArray? {
+        if (!available || w <= 0 || h <= 0 || s1 <= s0 || y1 <= y0) return null
+        val out = IntArray(w * (y1 - y0))
+        return runCatching {
+            nativeWarpStrip(raw, w, h, s0, s1, y0, y1, cols, rows, dx, dy, out)
+            out
+        }.getOrNull()
+    }
+
+    fun edgeBlur(
+        wDark: FloatArray, wBright: FloatArray, guide: FloatArray,
+        bw: Int, bh: Int, radius: Int, passes: Int
+    ): Boolean {
+        if (!available || bw <= 0 || bh <= 0 || radius < 0 || passes <= 0) return false
+        return runCatching {
+            nativeEdgeBlur(wDark, wBright, guide, bw, bh, radius, passes)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun hdrFuseStrip(
+        px0: IntArray, pxDark: IntArray?, pxBright: IntArray?,
+        w: Int, h: Int, y0: Int, y1: Int, lw: Int, lh: Int,
+        wDark: FloatArray, wBright: FloatArray, darkLift: FloatArray
+    ): IntArray? {
+        if (!available || w <= 0 || h <= 0 || y1 <= y0 || lw <= 0 || lh <= 0) return null
+        val out = IntArray(w * (y1 - y0))
+        return runCatching {
+            nativeHdrFuseStrip(px0, pxDark, pxBright, w, h, y0, y1, lw, lh, wDark, wBright, darkLift, out)
+            out
+        }.getOrNull()
+    }
+
+    fun burstMergeStrip(frames: Array<IntArray>, count: Int, weights: FloatArray): IntArray? {
+        if (!available || frames.isEmpty() || count <= 0 || weights.size < 256) return null
+        val out = IntArray(count)
+        return runCatching {
+            nativeBurstMergeStrip(frames, count, weights, out)
+            out
+        }.getOrNull()
+    }
+
+    fun superResStrip(
+        frames: Array<IntArray>, frameW: FloatArray,
+        w: Int, ph: Int, yOffset: Int, outRows: Int, weights: FloatArray
+    ): IntArray? {
+        if (!available || frames.isEmpty() || w <= 0 || ph <= 0 || outRows <= 0 || weights.size < 256) return null
+        val out = IntArray(w * outRows)
+        return runCatching {
+            nativeSuperResStrip(frames, frameW, w, ph, yOffset, outRows, weights, out)
+            out
+        }.getOrNull()
     }
 
     // Exercises 2 full 8-pixel NEON lanes plus a 1-pixel scalar tail against Kotlin luma math.

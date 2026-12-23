@@ -47,9 +47,11 @@ private fun readGrey(src: PhotoSource, w: Int, h: Int, strip: Int): ByteArray {
     while (y < h) {
         val y1 = min(h, y + strip)
         val px = src.rows(y, y1)
-        for (i in px.indices) {
-            val c = px[i]
-            out[y * w + i] = ((((c shr 16) and 255) * 54 + ((c shr 8) and 255) * 183 + (c and 255) * 19) shr 8).toByte()
+        if (!NativeCore.argbToGrey(px, out, y * w, px.size)) {
+            for (i in px.indices) {
+                val c = px[i]
+                out[y * w + i] = ((((c shr 16) and 255) * 54 + ((c shr 8) and 255) * 183 + (c and 255) * 19) shr 8).toByte()
+            }
         }
         y = y1
     }
@@ -104,6 +106,7 @@ private fun mtbMismatch(a: AlignLevel, am: Int, b: AlignLevel, bm: Int, dx: Int,
 
 // Returns global dx, dy such that img(x + dx, y + dy) matches ref(x, y).
 private fun alignGrey(ref: ByteArray, img: ByteArray, w: Int, h: Int): IntArray {
+    NativeCore.alignGrey(ref, img, w, h)?.let { return it }
     val ra = arrayListOf(AlignLevel(w, h, ref))
     val ia = arrayListOf(AlignLevel(w, h, img))
     while (min(ra.last().w, ra.last().h) >= 128 && ra.size < 8) {
@@ -143,6 +146,17 @@ private fun alignTiles(ref: ByteArray, img: ByteArray, w: Int, h: Int, gx: Int, 
     val rows = 3
     if (w < 256 || h < 256) {
         return TileField(1, 1, floatArrayOf(gx.toFloat()), floatArrayOf(gy.toFloat()), gy, gy, gx == 0 && gy == 0)
+    }
+    NativeCore.alignTiles(ref, img, w, h, gx, gy)?.let { (sdx, sdy) ->
+        var minY = Int.MAX_VALUE
+        var maxY = Int.MIN_VALUE
+        var zero = true
+        for (i in sdx.indices) {
+            if (abs(sdx[i]) > 0.25f || abs(sdy[i]) > 0.25f) zero = false
+            minY = min(minY, floor(sdy[i]).toInt())
+            maxY = max(maxY, ceil(sdy[i]).toInt())
+        }
+        return TileField(cols, rows, sdx, sdy, minY, maxY, zero)
     }
     // Downsample by 4x for fast local search (±6 quarter-res px = ±24 full-res px, ~1.5 deg wrist roll).
     val r2 = halveLevel(halveLevel(AlignLevel(w, h, ref)))
@@ -269,6 +283,7 @@ private fun alignedStripTiled(src: PhotoSource, f: TileField, w: Int, h: Int, y0
     val s0 = (y0 + f.minDy).coerceIn(0, h - 1)
     val s1 = (y1 - 1 + f.maxDy).coerceIn(0, h - 1) + 1
     val raw = src.rows(s0, s1)
+    NativeCore.warpStrip(raw, w, h, s0, s1, y0, y1, f.cols, f.rows, f.dx, f.dy)?.let { return it }
     val out = IntArray(w * (y1 - y0))
 
     val cols = f.cols
@@ -311,6 +326,7 @@ private fun alignedStripTiled(src: PhotoSource, f: TileField, w: Int, h: Int, y0
 
 // Fast Tenengrad/Laplacian sharpness score on the center 50% of a greyscale frame (sampled every 2 px).
 private fun centerSharpness(g: ByteArray, w: Int, h: Int): Double {
+    NativeCore.centerSharpness(g, w, h)?.let { return it }
     val x0 = max(2, w / 4)
     val x1 = min(w - 2, (w * 3) / 4)
     val y0 = max(2, h / 4)
@@ -407,15 +423,17 @@ class HdrMerge(
             for (k in 0 until n) {
                 val px = aligned(k, y, y1)
                 val acc = low[k]
-                for (yy in y until y1) {
-                    val rowBase = (yy / block) * lw
-                    val o = (yy - y) * w
-                    for (x in 0 until w) {
-                        val c = px[o + x]
-                        val i = (rowBase + x / block) * 3
-                        acc[i] += ((c shr 16) and 255) / 255f
-                        acc[i + 1] += ((c shr 8) and 255) / 255f
-                        acc[i + 2] += (c and 255) / 255f
+                if (!NativeCore.accumulateLow(px, w, y, y1, block, lw, acc)) {
+                    for (yy in y until y1) {
+                        val rowBase = (yy / block) * lw
+                        val o = (yy - y) * w
+                        for (x in 0 until w) {
+                            val c = px[o + x]
+                            val i = (rowBase + x / block) * 3
+                            acc[i] += ((c shr 16) and 255) / 255f
+                            acc[i + 1] += ((c shr 8) and 255) / 255f
+                            acc[i + 2] += (c and 255) / 255f
+                        }
                     }
                 }
             }
@@ -452,8 +470,10 @@ class HdrMerge(
             if (hasDark) wDark[i] = 0.85f * smoothstep(0.80f, 0.97f, maxC)
             if (hasBright) wBright[i] = 0.40f * (1f - smoothstep(0.04f, 0.24f, l))
         }
-        val masks = arrayOf(wDark, wBright)
-        repeat(4) { edgeBlur(masks, guide, lw, lh, 5) }
+        if (!NativeCore.edgeBlur(wDark, wBright, guide, lw, lh, 5, 4)) {
+            val masks = arrayOf(wDark, wBright)
+            repeat(4) { edgeBlur(masks, guide, lw, lh, 5) }
+        }
         return Pair(wDark, wBright)
     }
 
@@ -519,6 +539,10 @@ class HdrMerge(
         val px0 = aligned(0, y0, y1)
         val pxDark = if (darkIdx >= 0) aligned(darkIdx, y0, y1) else null
         val pxBright = if (brightIdx >= 0) aligned(brightIdx, y0, y1) else null
+        NativeCore.hdrFuseStrip(px0, pxDark, pxBright, w, h, y0, y1, lw, lh, wDark, wBright, darkLift)?.let {
+            sink.put(y0, it)
+            return
+        }
         val out = IntArray(w * (y1 - y0))
         for (y in y0 until y1) {
             val f = ((y + 0.5f) * lh / h - 0.5f).coerceIn(0f, lh - 1f)
@@ -672,6 +696,10 @@ class BurstMerge(
     ) {
         val m = keptSources.size
         val frames = Array(m) { k -> alignedStripTiled(keptSources[k], keptFields[k], w, h, y0, y1) }
+        NativeCore.burstMergeStrip(frames, w * (y1 - y0), weights)?.let {
+            sink.put(y0, it)
+            return
+        }
         val ref = frames[0]
         val out = IntArray(w * (y1 - y0))
         for (i in out.indices) {
@@ -815,6 +843,10 @@ class SuperResMerge(
         val m = keptSources.size
 
         val frames = Array(m) { k -> alignedStripTiled(keptSources[k], keptFields[k], w, h, py0, py1) }
+        NativeCore.superResStrip(frames, frameW, w, ph, y0 - py0, y1 - y0, weights)?.let {
+            sink.put(y0, it)
+            return
+        }
         val ref = frames[0]
         val yBuf = FloatArray(w * ph)
         val cbBuf = FloatArray(w * ph)
