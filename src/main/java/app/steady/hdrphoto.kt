@@ -5,25 +5,41 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
+import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.DngCreator
+import android.hardware.camera2.TotalCaptureResult
 import android.media.ExifInterface
 import android.os.Handler
 import android.provider.MediaStore
+import android.util.Size
 import androidx.camera.core.Camera
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -398,84 +414,277 @@ class RawShooter(
 }
 
 
-// Step 5A probe: captures a 4-frame RAW DNG burst, inspects TIFF/SubIFD tags natively via C++,
-// verifies identical uncompressed 16-bit Bayer strip layouts, and round-trip saves frame 0 before Step 5B stacking.
+// Ring-buffers Camera2 TotalCaptureResult metadata only while a RAW STACK burst is running,
+// letting DngCreator write OEM-calibrated DNG tags around our C++-stacked 16-bit Bayer pixels.
+class RawResultCache {
+    private val active = AtomicBoolean(false)
+    private val lock = Any()
+    private val entries = ArrayDeque<Pair<Long, TotalCaptureResult>>(64)
+
+    val callback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult,
+        ) {
+            if (!active.get()) return
+            val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+            synchronized(lock) {
+                if (entries.size >= 64) entries.removeFirst()
+                entries.addLast(ts to result)
+            }
+        }
+    }
+
+    fun start() {
+        synchronized(lock) { entries.clear() }
+        active.set(true)
+    }
+
+    fun hasTimestamp(targetTs: Long): Boolean = synchronized(lock) {
+        entries.any { it.first == targetTs }
+    }
+
+    fun stopAndSnapshot(): List<Pair<Long, TotalCaptureResult>> {
+        active.set(false)
+        synchronized(lock) {
+            val copy = entries.toList()
+            entries.clear()
+            return copy
+        }
+    }
+
+    fun clear() {
+        active.set(false)
+        synchronized(lock) { entries.clear() }
+    }
+}
+
+private fun exifOrientation(rotationDegrees: Int): Int = when (((rotationDegrees % 360) + 360) % 360) {
+    90 -> ExifInterface.ORIENTATION_ROTATE_90
+    180 -> ExifInterface.ORIENTATION_ROTATE_180
+    270 -> ExifInterface.ORIENTATION_ROTATE_270
+    else -> ExifInterface.ORIENTATION_NORMAL
+}
+
+// Captures 4 uncompressed RAW_SENSOR frames in memory, streams tightly packed 16-bit Bayer planes to cacheDir,
+// stacks them natively in C++17 + NEON with Bayer-locked shifts, and exports a single OEM-calibrated DNG via DngCreator.
 class RawStackShooter(
     private val context: Context,
     private val capture: ImageCapture,
+    private val characteristics: CameraCharacteristics,
+    private val rawResults: RawResultCache,
     private val handler: Handler,
-    private val mainExecutor: Executor,
     private val say: (String) -> Unit,
     private val finished: (String) -> Unit,
 ) {
     private val count = 4
     private val files = ArrayList<File>()
+    private val timestamps = LongArray(count)
+    private val rotations = IntArray(count)
     private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private var captureStartMs = 0L
+    private var frameW = 0
+    private var frameH = 0
 
     fun start() {
         say("Steadying…")
+        rawResults.start()
         waitUntilSteady(context, handler) {
             captureStartMs = System.currentTimeMillis()
             shoot(0)
         }
     }
 
+    private fun writeRawPlane(plane: ImageProxy.PlaneProxy, w: Int, h: Int, dst: File) {
+        val buf = plane.buffer.duplicate()
+        buf.rewind()
+        val rowBytes = w * 2
+        val rowStride = plane.rowStride
+        if (rowStride == rowBytes) {
+            FileOutputStream(dst).channel.use { ch ->
+                buf.limit(min(buf.capacity(), rowBytes * h))
+                while (buf.hasRemaining()) {
+                    if (ch.write(buf) <= 0) break
+                }
+            }
+        } else {
+            val row = ByteArray(rowBytes)
+            BufferedOutputStream(FileOutputStream(dst), 65536).use { out ->
+                for (y in 0 until h) {
+                    buf.position(y * rowStride)
+                    buf.get(row, 0, rowBytes)
+                    out.write(row)
+                }
+            }
+        }
+    }
+
     private fun shoot(i: Int) {
         if (i == count) {
-            probeAndSave(System.currentTimeMillis() - captureStartMs)
+            val capMs = System.currentTimeMillis() - captureStartMs
+            ioExecutor.shutdown()
+            stackAndSave(capMs)
             return
         }
         say("Hold still… RAW ${i + 1} of $count")
-        val file = File(context.cacheDir, "rawstack_${stamp}_$i.dng")
+        val file = File(context.cacheDir, "rawstack_${stamp}_$i.raw")
         files.add(file)
-        val options = ImageCapture.OutputFileOptions.Builder(file).build()
-        capture.takePicture(options, mainExecutor, object : ImageCapture.OnImageSavedCallback {
-            override fun onImageSaved(output: ImageCapture.OutputFileResults) = shoot(i + 1)
+        capture.takePicture(ioExecutor, object : ImageCapture.OnImageCapturedCallback() {
+            override fun onCaptureSuccess(image: ImageProxy) {
+                var err: String? = null
+                try {
+                    if (image.format != ImageFormat.RAW_SENSOR) {
+                        err = "Expected RAW_SENSOR, got format ${image.format}"
+                    } else if (image.planes.isEmpty()) {
+                        err = "RAW image has no pixel plane"
+                    } else {
+                        val w = image.width
+                        val h = image.height
+                        if (w < 16 || h < 16 || (w and 1) != 0 || (h and 1) != 0) {
+                            err = "Invalid RAW size ${w}x$h"
+                        } else if (i == 0) {
+                            frameW = w
+                            frameH = h
+                        } else if (w != frameW || h != frameH) {
+                            err = "Mismatched RAW size ${w}x$h (expected ${frameW}x$frameH)"
+                        }
+                        if (err == null) {
+                            timestamps[i] = image.imageInfo.timestamp
+                            rotations[i] = image.imageInfo.rotationDegrees
+                            writeRawPlane(image.planes[0], w, h, file)
+                        }
+                    }
+                } catch (e: Exception) {
+                    err = "RAW read failed: ${e.message}"
+                } finally {
+                    image.close()
+                }
+                handler.post {
+                    if (err != null) {
+                        abort(err)
+                    } else {
+                        shoot(i + 1)
+                    }
+                }
+            }
 
             override fun onError(exception: ImageCaptureException) {
-                cleanUp()
-                finished("RAW stack shot ${i + 1} failed: ${exception.message}")
+                handler.post { abort("RAW stack shot ${i + 1} failed: ${exception.message}") }
             }
         })
+    }
+
+    private fun abort(msg: String) {
+        rawResults.clear()
+        ioExecutor.shutdown()
+        cleanUp()
+        finished(msg)
     }
 
     private fun cleanUp() {
         for (f in files) f.delete()
     }
 
-    private fun probeAndSave(captureMs: Long) {
-        say("Probing $count DNGs…")
+    private fun matchCaptureResult(
+        results: List<Pair<Long, TotalCaptureResult>>,
+        targetTs: Long,
+    ): Pair<TotalCaptureResult?, Long> {
+        if (results.isEmpty()) return null to -1L
+        results.firstOrNull { it.first == targetTs }?.let { return it.second to 0L }
+        val withWb = results.filter { it.second.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT) != null }
+        val pool = if (withWb.isNotEmpty()) withWb else results
+        val best = pool.minByOrNull { abs(it.first - targetTs) } ?: return null to -1L
+        return best.second to (abs(best.first - targetTs) / 1_000_000L)
+    }
+
+    private fun stackAndSave(captureMs: Long) {
+        say("Stacking $count 16-bit RAW frames…")
         Thread {
             var message: String
-            val outFile = File(context.cacheDir, "rawstack_${stamp}_out.dng")
+            val stackedRaw = File(context.cacheDir, "rawstack_${stamp}_stacked.raw")
+            val dngFile = File(context.cacheDir, "rawstack_${stamp}_out.dng")
             try {
-                val t0 = System.currentTimeMillis()
-                val probes = files.map { NativeCore.probeDng(it.absolutePath) }
-                val probeMs = System.currentTimeMillis() - t0
-                val distinct = probes.distinct()
-                val allMatch = distinct.size == 1
-                val stackable = allMatch && probes[0].contains("stackable=yes")
-                val mbEach = files[0].length() / (1024.0 * 1024.0)
+                // Allow a brief grace window if the last frame's Camera2 CaptureResult arrives right after ImageProxy.
+                val lastTs = timestamps[count - 1]
+                if (lastTs != 0L && !rawResults.hasTimestamp(lastTs)) {
+                    runCatching { Thread.sleep(40L) }
+                }
+                val capturedResults = rawResults.stopAndSnapshot()
 
-                // Round-trip copy verifies cache write + MediaStore DNG export before Step 5B modifies pixel strips.
-                files[0].inputStream().use { inp ->
-                    FileOutputStream(outFile).use { out -> inp.copyTo(out) }
-                }
-                val name = "STEADY_RAWSTACK_$stamp.dng"
-                val ok = saveToPictures(context, outFile, name, "image/x-adobe-dng")
-                val diffTag = if (allMatch) "" else " | diff=${distinct.size}"
-                message = if (ok) {
-                    "Saved $name to Pictures/Steady\n$count RAW frames (%.1f MB each), Step 5A probe: stackable=${if (stackable) "yes" else "no"}\nProfile(dng): cap=${captureMs}ms probe=${probeMs}ms | ${probes[0]}$diffTag"
-                        .format(mbEach)
+                val cfa = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: -1
+                val blkPattern = characteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+                val blk = if (blkPattern != null) {
+                    val vals = IntArray(4)
+                    blkPattern.copyTo(vals, 0)
+                    vals.average().toFloat()
+                } else -1f
+                val wht = characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 0
+
+                val res = NativeCore.stackRawFiles(
+                    files.map { it.absolutePath }.toTypedArray(),
+                    stackedRaw.absolutePath,
+                    frameW,
+                    frameH,
+                    cfa,
+                    blk,
+                    wht,
+                )
+                if (!res.ok) {
+                    message = "RAW stack failed: ${res.error}"
                 } else {
-                    "Saving the RAW stack DNG failed"
+                    val (matchedResult, tsDiffMs) = matchCaptureResult(capturedResults, timestamps[res.refIdx])
+                    if (matchedResult == null) {
+                        message = "RAW stack failed: no Camera2 CaptureResult metadata captured"
+                    } else {
+                        handler.post { say("Writing 16-bit DNG…") }
+                        val tDng0 = System.currentTimeMillis()
+                        val rawBytes = frameW.toLong() * frameH.toLong() * 2L
+                        DngCreator(characteristics, matchedResult).use { dng ->
+                            dng.setOrientation(exifOrientation(rotations[res.refIdx]))
+                            RandomAccessFile(stackedRaw, "r").use { raf ->
+                                val rawBuf: ByteBuffer = try {
+                                    raf.channel.map(FileChannel.MapMode.READ_ONLY, 0L, rawBytes)
+                                        .order(ByteOrder.nativeOrder())
+                                } catch (_: Throwable) {
+                                    ByteBuffer.allocateDirect(rawBytes.toInt())
+                                        .order(ByteOrder.nativeOrder())
+                                        .also { direct ->
+                                            while (direct.hasRemaining()) {
+                                                if (raf.channel.read(direct) <= 0) break
+                                            }
+                                            direct.flip()
+                                        }
+                                }
+                                FileOutputStream(dngFile).use { out ->
+                                    dng.writeByteBuffer(out, Size(frameW, frameH), rawBuf, 0L)
+                                }
+                            }
+                        }
+                        val dngMs = System.currentTimeMillis() - tDng0
+                        val outProbe = NativeCore.probeDng(dngFile.absolutePath)
+                        val mb = dngFile.length() / (1024.0 * 1024.0)
+                        val name = "STEADY_RAWSTACK_$stamp.dng"
+                        val ok = saveToPictures(context, dngFile, name, "image/x-adobe-dng")
+                        val totalS = (System.currentTimeMillis() - captureStartMs) / 1000.0
+                        message = if (ok) {
+                            "Saved $name to Pictures/Steady\n${frameW}x$frameH, $count-frame 16-bit RAW stack (%.1f MB DNG) in %.1f s\nProfile(rawstack): cap=${captureMs}ms ${res.profile} dng=${dngMs}ms tsDiff=${tsDiffMs}ms | $outProbe"
+                                .format(mb, totalS)
+                        } else {
+                            "Saving the stacked DNG failed"
+                        }
+                    }
                 }
+            } catch (e: OutOfMemoryError) {
+                message = "RAW stack ran out of memory on this phone"
             } catch (e: Exception) {
-                message = "RAW stack probe failed: ${e.message}"
+                message = "RAW stack failed: ${e.message}"
             } finally {
+                rawResults.clear()
                 cleanUp()
-                outFile.delete()
+                stackedRaw.delete()
+                dngFile.delete()
             }
             handler.post { finished(message) }
         }.start()
