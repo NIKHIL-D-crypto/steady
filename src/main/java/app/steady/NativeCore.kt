@@ -53,6 +53,7 @@ object NativeCore {
         frames: Array<IntArray>, frameW: FloatArray,
         w: Int, ph: Int, yOffset: Int, outRows: Int, weights: FloatArray, out: IntArray
     )
+    private external fun nativeProbeDng(path: String): String
 
     fun argbToGrey(argb: IntArray, out: ByteArray, outOffset: Int, count: Int = argb.size): Boolean {
         if (!available || count <= 0 || count > argb.size || outOffset < 0 || outOffset > out.size - count) {
@@ -155,6 +156,12 @@ object NativeCore {
             nativeSuperResStrip(frames, frameW, w, ph, yOffset, outRows, weights, out)
             out
         }.getOrNull()
+    }
+
+    fun probeDng(path: String): String {
+        if (!available) return "native unavailable"
+        if (path.isBlank()) return "err: empty path"
+        return runCatching { nativeProbeDng(path) }.getOrElse { "err: ${it.message ?: it.javaClass.simpleName}" }
     }
 
     // Exercises 2 full 8-pixel NEON lanes plus a 1-pixel scalar tail against Kotlin luma math.
