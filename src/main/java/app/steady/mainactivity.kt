@@ -161,6 +161,9 @@ class MainActivity : ComponentActivity() {
     private val meter by lazy { PowerMeter(this) }
     private var boundRotation = -1
     private var ownAllowed = true // false once Steady's stabilizer drew nothing on this phone
+    private var preferSteadyStab = false
+    private var osStabAvailable = false
+    private var boundStab = Stab.OFF
     private val analyzer by lazy { ShakeAnalyzer(this) }
     private val renderer by lazy { VideoRenderer(this) }
     private var enhance = Enhance.LIGHT
@@ -272,7 +275,7 @@ class MainActivity : ComponentActivity() {
         val wasTeleport = shot == Shot.TELEPORT
         shot = target
         updateModeTabs()
-        rebind()
+        rebind(keepStatus = false)
         if (wasTeleport) camera?.cameraControl?.setZoomRatio(1.0f)
     }
 
@@ -309,18 +312,18 @@ class MainActivity : ComponentActivity() {
     }
 
     // Builds the camera again (new orientation, or a different mode), keeping STAB on/off and the zoom.
-    private fun rebind() {
+    private fun rebind(keepStatus: Boolean = true) {
         val provider = cameraProvider ?: return
         val enabled = processor?.enabled ?: true
         val zoom = camera?.cameraInfo?.zoomState?.value?.zoomRatio
-        val keep = message
+        val keep = if (keepStatus) message else ""
         processor?.release()
         processor = null
         metrics = ""
         bind(provider)
         processor?.enabled = enabled
         showLeftAction()
-        showStatus(keep)
+        if (keep.isNotEmpty() && message.isEmpty()) showStatus(keep)
         if (shot != Shot.TELEPORT) zoom?.let { camera?.cameraControl?.setZoomRatio(it) }
     }
 
@@ -338,7 +341,10 @@ class MainActivity : ComponentActivity() {
     // While importing, the IMPORT pill becomes CANCEL and the slim bar at the top tracks progress.
     private fun setImporting(on: Boolean) {
         importing = on
-        if (!on) meter.stop()
+        if (!on) {
+            meter.stop()
+            powerLine = meter.line()
+        }
         importButton.isEnabled = true
         importButton.text = if (on) "CANCEL" else "IMPORT"
         stylePill(importButton, on, colRed)
@@ -398,7 +404,7 @@ class MainActivity : ComponentActivity() {
                     runOnUiThread {
                         setImporting(false)
                         showStatus(
-                            if (ok) "Saved $name to Movies/Steady\n$summary\nEnhance: ${enhanceNow.label}, look: ${lookNow.label}\n${meter.line()}"
+                            if (ok) "Saved $name to Movies/Steady\n$summary\nEnhance: ${enhanceNow.label}, look: ${lookNow.label}"
                             else "Saving failed"
                         )
                     }
@@ -425,6 +431,7 @@ class MainActivity : ComponentActivity() {
         enhance = Enhance.entries.getOrElse(prefs.getInt("enhance", 1)) { Enhance.LIGHT }
         look = Look.entries.getOrElse(prefs.getInt("look", 0)) { Look.NONE }
         rawPlusJpeg = prefs.getBoolean("raw_plus_jpeg", true)
+        preferSteadyStab = prefs.getBoolean("prefer_steady_stab", false)
         hdrEngine = HdrEngine.entries.getOrElse(prefs.getInt("hdr_engine", 0)) { HdrEngine.STEADY }
 
         previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
@@ -489,8 +496,24 @@ class MainActivity : ComponentActivity() {
             if (recording != null || busy) return@makePill
             when (shot) {
                 Shot.VIDEO -> {
-                    processor?.let { it.enabled = !it.enabled }
-                    showLeftAction()
+                    val p = processor
+                    if (p != null) {
+                        if (p.enabled) {
+                            p.enabled = false
+                            showLeftAction()
+                        } else if (osStabAvailable) {
+                            preferSteadyStab = false
+                            prefs.edit().putBoolean("prefer_steady_stab", false).apply()
+                            rebind(keepStatus = false)
+                        } else {
+                            p.enabled = true
+                            showLeftAction()
+                        }
+                    } else if (osStabAvailable && ownAllowed) {
+                        preferSteadyStab = true
+                        prefs.edit().putBoolean("prefer_steady_stab", true).apply()
+                        rebind(keepStatus = false)
+                    }
                 }
                 Shot.TELEPORT -> {
                     val nextPreset = when {
@@ -510,14 +533,14 @@ class MainActivity : ComponentActivity() {
                         val cur = opts.indexOf(boundHdrEngine).coerceAtLeast(0)
                         hdrEngine = opts[(cur + 1) % opts.size]
                         prefs.edit().putInt("hdr_engine", hdrEngine.ordinal).apply()
-                        rebind()
+                        rebind(keepStatus = false)
                     }
                 }
                 Shot.RAW -> {
                     if (rawSupported && rawJpegSupported) {
                         rawPlusJpeg = !rawPlusJpeg
                         prefs.edit().putBoolean("raw_plus_jpeg", rawPlusJpeg).apply()
-                        rebind()
+                        rebind(keepStatus = false)
                     }
                 }
                 else -> {}
@@ -736,10 +759,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun render() {
-        val lines = if (showInfo) {
-            listOf(stabLine, extensionsLine, metrics, powerLine, message, "(long-press info to copy)")
+        val visibleMsg = if (showInfo) {
+            message
         } else {
-            listOf(message)
+            message.lineSequence()
+                .filterNot { it.startsWith("Profile(") }
+                .joinToString("\n")
+                .trim()
+        }
+        val lines = if (showInfo) {
+            listOf(stabLine, extensionsLine, metrics, powerLine, visibleMsg, "(long-press info to copy)")
+        } else {
+            listOf(visibleMsg)
         }
         status.text = lines.filter { it.isNotEmpty() }.joinToString("\n")
         status.visibility = if (status.text.isEmpty()) View.GONE else View.VISIBLE
@@ -985,11 +1016,28 @@ class MainActivity : ComponentActivity() {
             Shot.VIDEO -> {
                 val hasOwn = processor != null
                 val on = processor?.enabled != false
+                val canSwitch = osStabAvailable && ownAllowed
                 leftAction.visibility = View.VISIBLE
-                leftAction.isEnabled = hasOwn
-                leftAction.alpha = if (hasOwn) 1f else 0.35f
-                leftAction.text = if (!hasOwn) "STAB -" else if (on) "STAB ON" else "STAB OFF"
-                stylePill(leftAction, hasOwn && on, colGreen)
+                leftAction.isEnabled = hasOwn || canSwitch
+                leftAction.alpha = if (hasOwn || canSwitch) 1f else 0.35f
+                when {
+                    hasOwn -> {
+                        leftAction.text = if (canSwitch) {
+                            if (on) "STEADY ON" else "STEADY OFF"
+                        } else {
+                            if (on) "STAB ON" else "STAB OFF"
+                        }
+                        stylePill(leftAction, on, colGreen)
+                    }
+                    boundStab == Stab.OS_BOTH || boundStab == Stab.OS_VIDEO -> {
+                        leftAction.text = "OS EIS"
+                        stylePill(leftAction, true, colAmber)
+                    }
+                    else -> {
+                        leftAction.text = "STAB -"
+                        stylePill(leftAction, false, colGreen)
+                    }
+                }
             }
             Shot.TELEPORT -> {
                 leftAction.visibility = View.VISIBLE
@@ -1089,12 +1137,22 @@ class MainActivity : ComponentActivity() {
         val info = provider.getCameraInfo(selector)
         val previewStab = Preview.getPreviewCapabilities(info).isStabilizationSupported
         val videoStab = Recorder.getVideoCapabilities(info).isStabilizationSupported
-        val modes = listOfNotNull(
-            Stab.OS_BOTH.takeIf { previewStab },
-            Stab.OS_VIDEO.takeIf { videoStab },
-            Stab.OWN.takeIf { allowOwn },
-            Stab.OFF
-        )
+        osStabAvailable = previewStab || videoStab
+        val modes = if (preferSteadyStab && allowOwn) {
+            listOfNotNull(
+                Stab.OWN,
+                Stab.OS_BOTH.takeIf { previewStab },
+                Stab.OS_VIDEO.takeIf { videoStab },
+                Stab.OFF
+            )
+        } else {
+            listOfNotNull(
+                Stab.OS_BOTH.takeIf { previewStab },
+                Stab.OS_VIDEO.takeIf { videoStab },
+                Stab.OWN.takeIf { allowOwn },
+                Stab.OFF
+            )
+        }
         var lastError: Exception? = null
         for (mode in modes) {
             val preview = Preview.Builder()
@@ -1130,6 +1188,7 @@ class MainActivity : ComponentActivity() {
                 continue
             }
             processor = own
+            boundStab = mode
             video = capture
             photo = null
             syncLight()
@@ -1352,7 +1411,8 @@ class MainActivity : ComponentActivity() {
         busy = false
         updateShutterVisual()
         meter.stop()
-        showStatus(result + "\n" + meter.line())
+        powerLine = meter.line()
+        showStatus(result)
         followRotation()
     }
 
@@ -1545,10 +1605,11 @@ class MainActivity : ComponentActivity() {
             if (event is VideoRecordEvent.Finalize) {
                 recording = null
                 meter.stop()
+                powerLine = meter.line()
                 updateShutterVisual()
                 showStatus(
-                    if (event.hasError()) "Save failed (error ${event.error}): ${event.cause}\n${meter.line()}"
-                    else "Saved to Movies/Steady\n${meter.line()}"
+                    if (event.hasError()) "Save failed (error ${event.error}): ${event.cause}"
+                    else "Saved to Movies/Steady"
                 )
                 followRotation()
             }
