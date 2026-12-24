@@ -7,6 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(steady_native SHARED
     steady_native.cpp
+    photo_merge.cpp
+    raw_stack.cpp
     raw_hdr.cpp
 )
 

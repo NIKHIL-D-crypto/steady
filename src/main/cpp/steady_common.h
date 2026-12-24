@@ -174,8 +174,9 @@ inline float32x4_t neonRecip(float32x4_t x) {
 }
 #endif
 
-// Shared alignment primitives defined in steady_native.cpp.
+// Shared alignment & sharpness primitives defined in steady_native.cpp.
 GreyLevel halveGrey(const uint8_t* src, int w, int h);
+double centerSharpnessImpl(const uint8_t* g, int w, int h);
 void alignGreyImpl(const uint8_t* ref, const uint8_t* img, int w, int h, int& outDx, int& outDy);
 void alignRawTiles(
     const uint8_t* ref0,
