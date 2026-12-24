@@ -97,7 +97,7 @@ class MainActivity : ComponentActivity() {
     private var shutterReady = false
 
     private val handler = Handler(Looper.getMainLooper())
-    private val session by lazy {
+    private val session: CameraSession by lazy {
         CameraSession(
             context = this,
             lifecycleOwner = this,
