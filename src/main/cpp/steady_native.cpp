@@ -11,12 +11,9 @@
 #include <unistd.h>
 #include <vector>
 
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-#include <arm_neon.h>
-#define STEADY_HAS_NEON 1
-#else
-#define STEADY_HAS_NEON 0
-#endif
+#include "steady_common.h"
+
+using namespace steady_internal;
 
 namespace {
 
@@ -34,22 +31,11 @@ inline const char* compiledAbi() {
 #endif
 }
 
-inline int clampInt(int v, int lo, int hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
-}
-
-inline float clampFloat(float v, float lo, float hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
-}
 
 inline float lumaF(float r, float g, float b) {
     return 0.2126f * r + 0.7152f * g + 0.0722f * b;
 }
 
-inline float smoothstepF(float edge0, float edge1, float x) {
-    const float t = clampFloat((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
-    return t * t * (3.0f - 2.0f * t);
-}
 
 // Converts packed little-endian ARGB (0xAARRGGBB -> bytes B, G, R, A) to Rec.709 luma:
 // (R * 54 + G * 183 + B * 19) >> 8, matching hdrmerge.kt bit-for-bit.
@@ -100,11 +86,10 @@ void accumulateLowImpl(
     }
 }
 
-struct GreyLevel {
-    int w;
-    int h;
-    std::vector<uint8_t> g;
-};
+
+}  // namespace
+
+namespace steady_internal {
 
 GreyLevel halveGrey(const uint8_t* src, int w, int h) {
     const int nw = w / 2;
@@ -130,6 +115,10 @@ GreyLevel halveGrey(const uint8_t* src, int w, int h) {
     }
     return out;
 }
+
+}  // namespace steady_internal
+
+namespace {
 
 int medianByteImpl(const uint8_t* g, int len) {
     int hist[256] = {};
@@ -173,6 +162,10 @@ int mtbMismatchImpl(
     }
     return err;
 }
+
+}  // namespace
+
+namespace steady_internal {
 
 void alignGreyImpl(const uint8_t* ref, const uint8_t* img, int w, int h, int& outDx, int& outDy) {
     std::vector<GreyLevel> ra;
@@ -224,6 +217,10 @@ void alignGreyImpl(const uint8_t* ref, const uint8_t* img, int w, int h, int& ou
     outDx = dx;
     outDy = dy;
 }
+
+}  // namespace steady_internal
+
+namespace {
 
 void alignTilesImpl(
     const uint8_t* ref,
@@ -828,17 +825,6 @@ struct DngInfo {
     bool stackable = false;
 };
 
-inline uint16_t readU16(const uint8_t* p, bool le) {
-    return le ? static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8))
-              : static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
-}
-
-inline uint32_t readU32(const uint8_t* p, bool le) {
-    return le ? (static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-                 (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24))
-              : ((static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
-                 (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]));
-}
 
 inline size_t tiffTypeSize(uint16_t type) {
     switch (type) {
@@ -1211,25 +1197,6 @@ std::string formatDngProbe(const DngInfo& d) {
 }
 
 
-inline void readRawRows(
-    FILE* fp,
-    int w,
-    int sy0,
-    int count,
-    uint16_t* dst
-) {
-    if (count <= 0) return;
-    const uint64_t byteOff = static_cast<uint64_t>(sy0) * static_cast<uint64_t>(w) * sizeof(uint16_t);
-    const size_t totalSamples = static_cast<size_t>(count) * static_cast<size_t>(w);
-    if (std::fseek(fp, static_cast<long>(byteOff), SEEK_SET) == 0) {
-        const size_t got = std::fread(dst, sizeof(uint16_t), totalSamples, fp);
-        if (got < totalSamples) {
-            std::memset(dst + got, 0, (totalSamples - got) * sizeof(uint16_t));
-        }
-    } else {
-        std::memset(dst, 0, totalSamples * sizeof(uint16_t));
-    }
-}
 
 // Refines an initial half-res shift by +/-1 pixel using L1 SAD when exposure matches closely.
 void refineHalfShiftSad(
@@ -1276,14 +1243,6 @@ void refineHalfShiftSad(
     dy = by;
 }
 
-#if STEADY_HAS_NEON
-inline float32x4_t neonRecip(float32x4_t x) {
-    float32x4_t inv = vrecpeq_f32(x);
-    inv = vmulq_f32(inv, vrecpsq_f32(x, inv));
-    inv = vmulq_f32(inv, vrecpsq_f32(x, inv));
-    return inv;
-}
-#endif
 
 // Solves a 3x3 linear system A*x = b via Cramer's rule for affine tile-field fitting.
 bool solve3x3(const double a[3][3], const double b[3], double x[3]) {
@@ -1307,79 +1266,10 @@ bool solve3x3(const double a[3][3], const double b[3], double x[3]) {
     return true;
 }
 
-constexpr int kRawTileCols = 4;
-constexpr int kRawTileRows = 3;
-constexpr int kRawTileCount = kRawTileCols * kRawTileRows;
-constexpr int kRawMaxLocalHalf = 16;  // +/-32 full-res Bayer px local delta from global shift
 
-struct RawTileGrid {
-    int dx[kRawTileCount]{};
-    int dy[kRawTileCount]{};
-    int gdx = 0;
-    int gdy = 0;
-    int maxDeltaPx = 0;
-};
+}  // namespace
 
-inline int quantEven(float v) {
-    return static_cast<int>(std::lround(v * 0.5f)) * 2;
-}
-
-// Bilinearly interpolates (and gently extrapolates at outer borders) a 4x3 tile grid at full-res (x, y),
-// returning strictly even Bayer-locked integer shifts clamped within safe strip-read margins.
-inline void evalEvenTileShift(
-    const RawTileGrid& grid,
-    int w,
-    int h,
-    int x,
-    int y,
-    int& outDx,
-    int& outDy
-) {
-    const float u = (static_cast<float>(x) + 0.5f) * static_cast<float>(kRawTileCols) / static_cast<float>(w) - 0.5f;
-    const float v = (static_cast<float>(y) + 0.5f) * static_cast<float>(kRawTileRows) / static_cast<float>(h) - 0.5f;
-
-    int i0, i1;
-    float tx;
-    if (u <= 0.0f) {
-        i0 = 0; i1 = 1; tx = std::max(-0.5f, u);
-    } else if (u >= static_cast<float>(kRawTileCols - 1)) {
-        i0 = kRawTileCols - 2; i1 = kRawTileCols - 1; tx = std::min(1.5f, u - static_cast<float>(i0));
-    } else {
-        i0 = static_cast<int>(std::floor(u));
-        i1 = i0 + 1;
-        tx = u - static_cast<float>(i0);
-    }
-
-    int j0, j1;
-    float ty;
-    if (v <= 0.0f) {
-        j0 = 0; j1 = 1; ty = std::max(-0.5f, v);
-    } else if (v >= static_cast<float>(kRawTileRows - 1)) {
-        j0 = kRawTileRows - 2; j1 = kRawTileRows - 1; ty = std::min(1.5f, v - static_cast<float>(j0));
-    } else {
-        j0 = static_cast<int>(std::floor(v));
-        j1 = j0 + 1;
-        ty = v - static_cast<float>(j0);
-    }
-
-    const float omtX = 1.0f - tx;
-    const float omtY = 1.0f - ty;
-    const float w00 = omtX * omtY;
-    const float w10 = tx * omtY;
-    const float w01 = omtX * ty;
-    const float w11 = tx * ty;
-
-    const int r0 = j0 * kRawTileCols;
-    const int r1 = j1 * kRawTileCols;
-    const float fdx = grid.dx[r0 + i0] * w00 + grid.dx[r0 + i1] * w10 +
-                      grid.dx[r1 + i0] * w01 + grid.dx[r1 + i1] * w11;
-    const float fdy = grid.dy[r0 + i0] * w00 + grid.dy[r0 + i1] * w10 +
-                      grid.dy[r1 + i0] * w01 + grid.dy[r1 + i1] * w11;
-
-    constexpr int kMaxExtrapPx = (kRawMaxLocalHalf + 4) * 2;  // +/-40 full-res px max from global shift
-    outDx = clampInt(quantEven(fdx), grid.gdx - kMaxExtrapPx, grid.gdx + kMaxExtrapPx);
-    outDy = clampInt(quantEven(fdy), grid.gdy - kMaxExtrapPx, grid.gdy + kMaxExtrapPx);
-}
+namespace steady_internal {
 
 // Estimates 4x3 Bayer-locked tile shifts on half-res green proxies (1 half-res px = 2 full-res Bayer px),
 // with coarse-to-fine pyramid search and 2-pass IRLS affine regularization to fill flat tiles and reject moving objects.
@@ -1640,6 +1530,10 @@ void alignRawTiles(
     }
     out.maxDeltaPx = maxDelta;
 }
+
+}  // namespace steady_internal
+
+namespace {
 
 // Merges a horizontal segment [segX0, segX1) of a 2-row Bayer pair across m aligned frames
 // using 2x2 quad-coupled Tukey biweight rejection so all 4 Bayer phases share one motion weight.

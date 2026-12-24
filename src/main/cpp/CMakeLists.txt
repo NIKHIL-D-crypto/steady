@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(steady_native SHARED
     steady_native.cpp
+    raw_hdr.cpp
 )
 
 target_compile_options(steady_native PRIVATE
