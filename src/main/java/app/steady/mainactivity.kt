@@ -8,16 +8,11 @@ import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
-import android.graphics.ImageFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.hardware.Sensor
-import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -43,7 +38,6 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
-import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -839,7 +833,7 @@ class MainActivity : ComponentActivity() {
 
     private fun syncProLimits() {
         try {
-            val back = backCamera()
+            val back = CameraDiagnostics.backCamera(this, camera)
             val caps = back.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList() ?: emptyList()
             val isoRange = back.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             val expRange = back.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
@@ -1230,7 +1224,7 @@ class MainActivity : ComponentActivity() {
             syncProLimits()
             stabLine = "Stabilization: ${mode.label}\n" +
                 "CameraX says: preview=$previewStab, video=$videoStab\n" +
-                hardwareReport() + "\n" + capabilityReport() +
+                CameraDiagnostics.hardwareReport(this, camera) + "\n" + CameraDiagnostics.capabilityReport(this, camera, photo) +
                 (lastError?.let { "\nRefused: ${it.message}" } ?: "")
             cropBar.min = 2
             cropBar.max = 30
@@ -1431,7 +1425,7 @@ class MainActivity : ComponentActivity() {
                 HdrEngine.OEM_NIGHT -> "Photo mode: OEM NIGHT (CameraX Extension)"
                 HdrEngine.STEADY -> "Photo mode: HDR (normal, then 2 stops darker and brighter)"
             }
-        } + "\n" + capabilityReport()
+        } + "\n" + CameraDiagnostics.capabilityReport(this, camera, photo)
         if (shot == Shot.PORTRAIT) {
             cropBar.min = 10
             cropBar.max = 100
@@ -1496,7 +1490,7 @@ class MainActivity : ComponentActivity() {
         meter.start(boundRawMode.tag)
         when (boundRawMode) {
             RawMode.STACK -> {
-                val chars = runCatching { backCamera() }.getOrNull()
+                val chars = runCatching { CameraDiagnostics.backCamera(this, camera) }.getOrNull()
                 if (chars == null) {
                     finishPhoto("RAW stack failed: camera characteristics unreadable")
                     return
@@ -1504,7 +1498,7 @@ class MainActivity : ComponentActivity() {
                 RawStackShooter(this, cap, chars, rawResultCache, handler, { showStatus(it) }) { finishPhoto(it) }.start()
             }
             RawMode.HDR -> {
-                val chars = runCatching { backCamera() }.getOrNull()
+                val chars = runCatching { CameraDiagnostics.backCamera(this, camera) }.getOrNull()
                 if (chars == null) {
                     finishPhoto("RAW HDR failed: camera characteristics unreadable")
                     return
@@ -1545,116 +1539,6 @@ class MainActivity : ComponentActivity() {
         updateShutterVisual()
         meter.start("PORTRAIT")
         PortraitShooter(this, cap, blurPct, handler, mainExecutor, { showStatus(it) }) { finishPhoto(it) }.start()
-    }
-
-    private fun backCamera(): CameraCharacteristics {
-        val cm = getSystemService(CameraManager::class.java)
-        boundCameraId()?.let { id ->
-            runCatching { cm.getCameraCharacteristics(id) }.getOrNull()?.let { return it }
-        }
-        return cm.cameraIdList
-            .map { cm.getCameraCharacteristics(it) }
-            .first { it.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
-    }
-
-    private fun hardwareReport(): String = try {
-        val back = backCamera()
-        val electronic = back.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toList()
-        val optical = back.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toList()
-        val sm = getSystemService(SensorManager::class.java)
-        val gyroscope = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null
-        val accelerometer = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) != null
-        "Camera hardware: electronic modes=$electronic, optical modes=$optical, gyroscope=$gyroscope, accelerometer=$accelerometer"
-    } catch (e: Exception) {
-        "Camera hardware: unreadable (${e.message})"
-    }
-
-    @OptIn(ExperimentalCamera2Interop::class)
-    private fun boundCameraId(): String? =
-        camera?.let { runCatching { Camera2CameraInfo.from(it.cameraInfo).cameraId }.getOrNull() }
-
-    private fun graphicsReport(): String = try {
-        val gles = getSystemService(ActivityManager::class.java)?.deviceConfigurationInfo?.glEsVersion ?: "?"
-        val feats = packageManager.systemAvailableFeatures ?: emptyArray()
-        val vkVer = feats.firstOrNull { it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION }?.version
-        val vkLvl = feats.firstOrNull { it.name == PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL }?.version
-        val vkComp = feats.firstOrNull { it.name == PackageManager.FEATURE_VULKAN_HARDWARE_COMPUTE }?.version
-        val vkStr = if (vkVer != null) {
-            val maj = (vkVer ushr 22) and 0x3FF
-            val min = (vkVer ushr 12) and 0x3FF
-            val pat = vkVer and 0xFFF
-            "$maj.$min.$pat (lvl=${vkLvl ?: "-"}, compute=${vkComp ?: "-"})"
-        } else "none"
-        "GPU: GLES=$gles, Vulkan=$vkStr"
-    } catch (e: Exception) {
-        "GPU: unreadable (${e.message})"
-    }
-
-    private fun capabilityReport(): String = try {
-        val cm = getSystemService(CameraManager::class.java)
-        val backIds = cm.cameraIdList.filter {
-            cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-        }
-        val boundId = boundCameraId()
-        val mainId = boundId ?: backIds.first()
-        val main = cm.getCameraCharacteristics(mainId)
-        val hwLevel = when (main.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
-            else -> "UNKNOWN"
-        }
-        val sensorPx = main.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-        val caps = main.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList() ?: emptyList()
-        fun has(c: Int) = if (c in caps) "yes" else "no"
-        val ultraHiRes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            has(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR)
-        } else "api<31"
-        val focus = if ((main.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) > 0f) "yes" else "no"
-        val zoom = camera?.cameraInfo?.zoomState?.value
-        val cxFormats = camera?.cameraInfo?.let { info ->
-            val fmts = ImageCapture.getImageCaptureCapabilities(info).supportedOutputFormats
-            buildList {
-                if (ImageCapture.OUTPUT_FORMAT_JPEG in fmts) add("JPEG")
-                if (ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR in fmts) add("ULTRA_HDR")
-                if (ImageCapture.OUTPUT_FORMAT_RAW in fmts) add("RAW")
-                if (ImageCapture.OUTPUT_FORMAT_RAW_JPEG in fmts) add("RAW_JPEG")
-            }.joinToString(",")
-        } ?: "-"
-        val boundPhotoSize = photo?.resolutionInfo?.resolution
-        val map = main.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val topJpegs = map?.getOutputSizes(ImageFormat.JPEG)
-            ?.sortedByDescending { it.width.toLong() * it.height }
-            ?.take(4)
-            ?.joinToString(",") { "${it.width}x${it.height}" } ?: "-"
-        val maxRaw = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
-        val maxJpegR = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            map?.getOutputSizes(ImageFormat.JPEG_R)?.maxByOrNull { it.width.toLong() * it.height }
-        } else null
-        val maxResMap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            main.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
-        } else null
-        val maxHiResJpeg = maxResMap?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height }
-        val maxHiResRaw = maxResMap?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
-        val expRange = main.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-        val shutter = if (expRange != null && expRange.lower > 0L) {
-            "1/${1_000_000_000L / expRange.lower}s..${expRange.upper / 1_000_000L}ms"
-        } else "unknown"
-        "Device: ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n" +
-            "Camera id=$mainId (bound=${boundId ?: "-"}, backs=${backIds.joinToString(",")}) | hw=$hwLevel | sensor=${sensorPx ?: "-"}\n" +
-            "Capabilities: RAW=${has(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)}, " +
-            "ultraHiRes=$ultraHiRes, manual=${has(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)} " +
-            "(ISO ${main.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)}), focus=$focus, " +
-            "burst=${has(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE)}\n" +
-            "CameraX: formats=[$cxFormats], boundPhoto=${boundPhotoSize ?: "-"}, " +
-            "lenses=${main.physicalCameraIds.size}, zoom=${zoom?.minZoomRatio}-${zoom?.maxZoomRatio}x\n" +
-            "JPEG top4: $topJpegs\n" +
-            "Sizes: RAW=${maxRaw ?: "-"}, JPEG_R=${maxJpegR ?: "-"}, hiResJPEG=${maxHiResJpeg ?: "-"}, hiResRAW=${maxHiResRaw ?: "-"}, shutter=$shutter\n" +
-            graphicsReport() + "\n" + NativeCore.report() + "\n" + GpuCompute.report()
-    } catch (e: Exception) {
-        "Capabilities: unreadable (${e.message})"
     }
 
     private fun toggleRecording() {
