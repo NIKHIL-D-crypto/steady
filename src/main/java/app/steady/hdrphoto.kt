@@ -28,6 +28,7 @@ import androidx.camera.core.ImageProxy
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -100,6 +101,64 @@ fun saveToPictures(context: Context, file: File, name: String, mime: String = "i
     values.put(MediaStore.Images.Media.IS_PENDING, 0)
     resolver.update(uri, values, null, null)
     return true
+}
+
+private class CountingOutputStream(private val delegate: OutputStream) : OutputStream() {
+    var bytesWritten: Long = 0L
+        private set
+
+    override fun write(b: Int) {
+        delegate.write(b)
+        bytesWritten++
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        delegate.write(b, off, len)
+        bytesWritten += len
+    }
+
+    override fun flush() = delegate.flush()
+
+    override fun close() = delegate.close()
+}
+
+// Streams output directly into Pictures/Steady via a 256 KB buffered MediaStore stream,
+// avoiding a temporary cache file and second full-file copy on eMMC storage.
+internal fun saveStreamToPictures(
+    context: Context,
+    name: String,
+    mime: String,
+    writer: (OutputStream) -> Unit,
+): Long {
+    val values = ContentValues().apply {
+        put(MediaStore.Images.Media.DISPLAY_NAME, name)
+        put(MediaStore.Images.Media.MIME_TYPE, mime)
+        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Steady")
+        put(MediaStore.Images.Media.IS_PENDING, 1)
+    }
+    val resolver = context.contentResolver
+    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return -1L
+    try {
+        val rawOut = resolver.openOutputStream(uri)
+            ?: throw IllegalStateException("Cannot open MediaStore output stream")
+        var written = 0L
+        CountingOutputStream(BufferedOutputStream(rawOut, 262_144)).use { out ->
+            writer(out)
+            out.flush()
+            written = out.bytesWritten
+        }
+        if (written <= 0L) {
+            runCatching { resolver.delete(uri, null, null) }
+            return -1L
+        }
+        values.clear()
+        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+        return written
+    } catch (t: Throwable) {
+        runCatching { resolver.delete(uri, null, null) }
+        throw t
+    }
 }
 
 // Takes the bracket (normal, darker, brighter), then merges and saves it.
@@ -605,7 +664,6 @@ class RawStackShooter(
         Thread {
             var message: String
             val stackedRaw = File(context.cacheDir, "rawstack_${stamp}_stacked.raw")
-            val dngFile = File(context.cacheDir, "rawstack_${stamp}_out.dng")
             try {
                 // Allow a brief grace window if the last frame's Camera2 CaptureResult arrives right after ImageProxy.
                 val lastTs = timestamps[count - 1]
@@ -639,38 +697,36 @@ class RawStackShooter(
                     if (matchedResult == null) {
                         message = "RAW stack failed: no Camera2 CaptureResult metadata captured"
                     } else {
-                        handler.post { say("Writing 16-bit DNG…") }
+                        handler.post { say("Saving 16-bit DNG…") }
                         val tDng0 = System.currentTimeMillis()
                         val rawBytes = frameW.toLong() * frameH.toLong() * 2L
-                        DngCreator(characteristics, matchedResult).use { dng ->
-                            dng.setOrientation(exifOrientation(rotations[res.refIdx]))
-                            RandomAccessFile(stackedRaw, "r").use { raf ->
-                                val rawBuf: ByteBuffer = try {
-                                    raf.channel.map(FileChannel.MapMode.READ_ONLY, 0L, rawBytes)
-                                        .order(ByteOrder.nativeOrder())
-                                } catch (_: Throwable) {
-                                    ByteBuffer.allocateDirect(rawBytes.toInt())
-                                        .order(ByteOrder.nativeOrder())
-                                        .also { direct ->
-                                            while (direct.hasRemaining()) {
-                                                if (raf.channel.read(direct) <= 0) break
+                        val name = "STEADY_RAWSTACK_$stamp.dng"
+                        val writtenBytes = saveStreamToPictures(context, name, "image/x-adobe-dng") { out ->
+                            DngCreator(characteristics, matchedResult).use { dng ->
+                                dng.setOrientation(exifOrientation(rotations[res.refIdx]))
+                                RandomAccessFile(stackedRaw, "r").use { raf ->
+                                    val rawBuf: ByteBuffer = try {
+                                        raf.channel.map(FileChannel.MapMode.READ_ONLY, 0L, rawBytes)
+                                            .order(ByteOrder.nativeOrder())
+                                    } catch (_: Throwable) {
+                                        ByteBuffer.allocateDirect(rawBytes.toInt())
+                                            .order(ByteOrder.nativeOrder())
+                                            .also { direct ->
+                                                while (direct.hasRemaining()) {
+                                                    if (raf.channel.read(direct) <= 0) break
+                                                }
+                                                direct.flip()
                                             }
-                                            direct.flip()
-                                        }
-                                }
-                                FileOutputStream(dngFile).use { out ->
+                                    }
                                     dng.writeByteBuffer(out, Size(frameW, frameH), rawBuf, 0L)
                                 }
                             }
                         }
                         val dngMs = System.currentTimeMillis() - tDng0
-                        val outProbe = NativeCore.probeDng(dngFile.absolutePath)
-                        val mb = dngFile.length() / (1024.0 * 1024.0)
-                        val name = "STEADY_RAWSTACK_$stamp.dng"
-                        val ok = saveToPictures(context, dngFile, name, "image/x-adobe-dng")
                         val totalS = (System.currentTimeMillis() - captureStartMs) / 1000.0
-                        message = if (ok) {
-                            "Saved $name to Pictures/Steady\n${frameW}x$frameH, $count-frame 16-bit RAW stack (%.1f MB DNG) in %.1f s\nProfile(rawstack): cap=${captureMs}ms ${res.profile} dng=${dngMs}ms tsDiff=${tsDiffMs}ms | $outProbe"
+                        message = if (writtenBytes > 0L) {
+                            val mb = writtenBytes / (1024.0 * 1024.0)
+                            "Saved $name to Pictures/Steady\n${frameW}x$frameH, $count-frame 16-bit RAW stack (%.1f MB DNG) in %.1f s\nProfile(rawstack): cap=${captureMs}ms ${res.profile} dng=${dngMs}ms(direct) tsDiff=${tsDiffMs}ms"
                                 .format(mb, totalS)
                         } else {
                             "Saving the stacked DNG failed"
@@ -685,7 +741,6 @@ class RawStackShooter(
                 rawResults.clear()
                 cleanUp()
                 stackedRaw.delete()
-                dngFile.delete()
             }
             handler.post { finished(message) }
         }.start()

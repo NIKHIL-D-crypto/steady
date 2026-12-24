@@ -314,6 +314,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
     private var mainStepY = -1
     private var mainEnhA = -1
     private var mainEnhB = -1
+    private var fastEnhance = false
     private var greyProgram = 0
     private var greyPos = 0
     private var greyTex = 0
@@ -646,6 +647,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         if (windowStartNs == 0L) windowStartNs = now
         if (now - windowStartNs >= 1_000_000_000L) {
             val fps = frames * 1e9 / (now - windowStartNs)
+            val enhTag = if (enhance == Enhance.OFF) enhance.label else "${enhance.label}(${if (fastEnhance) "5t" else "9t"})"
             if (!released) onMetrics(
                 "Steady stage: %.0f fps%s | shake %+.1f,%+.1f | slide %+.1f%%,%+.1f%% | roll %+.2f° | compute=%s | enh=%s"
                     .format(
@@ -657,7 +659,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
                         fixT * 100,
                         Math.toDegrees(fixR.toDouble()),
                         computeStatus,
-                        enhance.label
+                        enhTag
                     )
             )
             frames = 0
@@ -798,6 +800,29 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         }
     }
 
+    // Uses the 5-tap rational ENH shader on entry-level GPUs (e.g. PowerVR GE8320 / wg<=512)
+    // so live stabilized preview/video stays near 25-30 fps while mid-range+ GPUs keep full 9-tap.
+    private fun detectEntryLevelGpu(isEs3: Boolean): Boolean {
+        if (!isEs3) return true
+        val renderer = GLES20.glGetString(GLES20.GL_RENDERER)?.lowercase().orEmpty()
+        if ("powervr" in renderer || "mali-4" in renderer || "mali-t7" in renderer ||
+            "mali-t8" in renderer || "mali-g31" in renderer || "mali-g51" in renderer ||
+            "mali-g52" in renderer || "adreno (tm) 3" in renderer ||
+            "adreno (tm) 4" in renderer || "adreno (tm) 50" in renderer
+        ) {
+            return true
+        }
+        val ver = IntArray(2)
+        GLES31.glGetIntegerv(GLES31.GL_MAJOR_VERSION, ver, 0)
+        GLES31.glGetIntegerv(GLES31.GL_MINOR_VERSION, ver, 1)
+        if (ver[0] > 3 || (ver[0] == 3 && ver[1] >= 1)) {
+            val wg = IntArray(1)
+            GLES31.glGetIntegerv(GLES31.GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, wg, 0)
+            if (wg[0] in 1..512) return true
+        }
+        return false
+    }
+
     private fun ensureGl() {
         if (display != EGL14.EGL_NO_DISPLAY) return
         display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -839,7 +864,8 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-        mainProgram = link(MAIN_VERTEX, MAIN_FRAGMENT)
+        fastEnhance = detectEntryLevelGpu(isEs3)
+        mainProgram = link(MAIN_VERTEX, if (fastEnhance) MAIN_FRAGMENT_FAST else MAIN_FRAGMENT)
         mainPos = GLES20.glGetAttribLocation(mainProgram, "aPos")
         mainTex = GLES20.glGetAttribLocation(mainProgram, "aTex")
         mainMat = GLES20.glGetUniformLocation(mainProgram, "uMat")
@@ -993,6 +1019,76 @@ void main() {
         c = base + clamp(detail, -0.08, 0.08) * uEnhA.x;
         c = (c - 0.5) * (1.0 + uEnhA.z) + 0.5;
         float lEnh = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        c = clamp(mix(vec3(lEnh), c, uEnhA.w), 0.0, 1.0);
+    }
+    if (uLook != 0) {
+        float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        if (uLook == 1) {
+            c = vec3(c.r * 1.06 + 0.01, c.g * 1.01, c.b * 0.91);
+        } else if (uLook == 2) {
+            c = vec3(c.r * 0.93, c.g, c.b * 1.07 + 0.01);
+        } else if (uLook == 3) {
+            float t = (l - 0.5) * 0.06;
+            c = curve3(c, 0.35) * 0.93 + vec3(0.045 + t, 0.045, 0.050 - t);
+        } else if (uLook == 4) {
+            float v = curve1(l, 0.4);
+            c = vec3(v, v, v);
+        } else if (uLook == 5) {
+            c = curve3(vec3(l) + (c - vec3(l)) * 1.3, 0.25);
+        }
+        c = clamp(c, 0.0, 1.0);
+    }
+    gl_FragColor = vec4(c, s.a);
+}
+"""
+        // Entry-level GPU live shader: unrolled 5-tap cross with quartic rational weight (1 + x/4)^-4
+        // matching exp(-x) closely with half the external-OES fetches and zero exp() instructions.
+        const val MAIN_FRAGMENT_FAST = """
+#extension GL_OES_EGL_image_external : require
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying vec2 vTex;
+uniform samplerExternalOES uTexture;
+uniform int uLook;
+uniform int uEnhOn;
+uniform vec2 uStepX;
+uniform vec2 uStepY;
+uniform vec4 uEnhA; // sharpen, coreLevel, contrast, saturation
+uniform vec4 uEnhB; // invTwoSigmaSq, mixStrength, 0, 0
+vec3 curve3(vec3 x, float k) {
+    vec3 c = clamp(x, 0.0, 1.0);
+    return c + (c * c * (3.0 - 2.0 * c) - c) * k;
+}
+float curve1(float x, float k) {
+    float c = clamp(x, 0.0, 1.0);
+    return c + (c * c * (3.0 - 2.0 * c) - c) * k;
+}
+void main() {
+    vec4 s = texture2D(uTexture, vTex);
+    vec3 c = s.rgb;
+    if (uEnhOn != 0) {
+        vec3 n0 = texture2D(uTexture, vTex - uStepX).rgb;
+        vec3 n1 = texture2D(uTexture, vTex + uStepX).rgb;
+        vec3 n2 = texture2D(uTexture, vTex - uStepY).rgb;
+        vec3 n3 = texture2D(uTexture, vTex + uStepY).rgb;
+        vec3 lumaW = vec3(0.2126, 0.7152, 0.0722);
+        float lc = dot(c, lumaW);
+        vec4 dv = vec4(dot(n0, lumaW), dot(n1, lumaW), dot(n2, lumaW), dot(n3, lumaW)) - vec4(lc);
+        vec4 tv = vec4(1.0) / (vec4(1.0) + (0.25 * uEnhB.x) * (dv * dv));
+        tv *= tv;
+        vec4 wv = 0.77880 * (tv * tv);
+        vec3 bilatSum = c + n0 * wv.x + n1 * wv.y + n2 * wv.z + n3 * wv.w;
+        float bilatW = 1.0 + wv.x + wv.y + wv.z + wv.w;
+        vec3 base = mix(c, bilatSum / bilatW, uEnhB.y);
+        vec3 ringSum = c + n0 + n1 + n2 + n3;
+        vec3 detail = base - ringSum * 0.2;
+        detail = sign(detail) * max(abs(detail) - uEnhA.y, 0.0);
+        c = base + clamp(detail, -0.08, 0.08) * uEnhA.x;
+        c = (c - 0.5) * (1.0 + uEnhA.z) + 0.5;
+        float lEnh = dot(c, lumaW);
         c = clamp(mix(vec3(lEnh), c, uEnhA.w), 0.0, 1.0);
     }
     if (uLook != 0) {
