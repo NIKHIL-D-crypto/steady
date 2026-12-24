@@ -214,6 +214,72 @@ void alignGreyImpl(const uint8_t* ref, const uint8_t* img, int w, int h, int& ou
 
 namespace {
 
+// Solves a 3x3 linear system A*x = b via Cramer's rule for affine tile-field fitting.
+bool solve3x3(const double a[3][3], const double b[3], double x[3]) {
+    const double det =
+        a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
+        a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+        a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if (std::fabs(det) < 1e-6) return false;
+    const double invDet = 1.0 / det;
+    for (int col = 0; col < 3; ++col) {
+        double m[3][3];
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) m[r][c] = (c == col) ? b[r] : a[r][c];
+        }
+        const double d =
+            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+            m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+            m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        x[col] = d * invDet;
+    }
+    return true;
+}
+
+// Builds a monotonic 256-entry histogram-CDF LUT mapping img intensities onto ref's tone curve
+// when exposures differ (HDR brackets); stays identity when exposures match (burst stacks).
+bool buildExposureLut(
+    const uint8_t* ref,
+    const uint8_t* img,
+    int len,
+    uint8_t (&lut)[256]
+) {
+    int histR[256] = {};
+    int histI[256] = {};
+    int64_t sumR = 0;
+    int64_t sumI = 0;
+    for (int i = 0; i < len; ++i) {
+        const uint8_t r = ref[i];
+        const uint8_t v = img[i];
+        histR[r]++;
+        histI[v]++;
+        sumR += r;
+        sumI += v;
+    }
+    const double meanDiff = (len > 0) ? std::fabs(static_cast<double>(sumR - sumI) / static_cast<double>(len)) : 0.0;
+    if (meanDiff < 8.0) {
+        for (size_t v = 0; v < 256; ++v) lut[v] = static_cast<uint8_t>(v);
+        return false;
+    }
+    int cdfR[256];
+    int cdfI[256];
+    int accR = 0;
+    int accI = 0;
+    for (size_t v = 0; v < 256; ++v) {
+        accR += histR[v];
+        accI += histI[v];
+        cdfR[v] = accR;
+        cdfI[v] = accI;
+    }
+    int rIdx = 0;
+    for (size_t v = 0; v < 256; ++v) {
+        const int target = cdfI[v];
+        while (rIdx < 255 && cdfR[rIdx] < target) rIdx++;
+        lut[v] = static_cast<uint8_t>(rIdx);
+    }
+    return true;
+}
+
 void alignTilesImpl(
     const uint8_t* ref,
     const uint8_t* img,
@@ -226,116 +292,285 @@ void alignTilesImpl(
 ) {
     constexpr int cols = 4;
     constexpr int rows = 3;
+    constexpr int kTiles = cols * rows;
+    constexpr int kMaxLocalQ = 6;    // +/-24 full-res px coarse search
+    constexpr int kMaxLocalPx = 28;  // +/-28 full-res px final clamp
+
     const GreyLevel r1 = halveGrey(ref, w, h);
     const GreyLevel r2 = halveGrey(r1.g.data(), r1.w, r1.h);
     const GreyLevel i1 = halveGrey(img, w, h);
     const GreyLevel i2 = halveGrey(i1.g.data(), i1.w, i1.h);
 
-    const int sw = r2.w;
-    const int sh = r2.h;
-    const int bx = static_cast<int>(std::lround(gx / 4.0f));
-    const int by = static_cast<int>(std::lround(gy / 4.0f));
-    const int tw = sw / cols;
-    const int th = sh / rows;
+    uint8_t iLut[256];
+    const bool diffExposure = buildExposureLut(r2.g.data(), i2.g.data(), r2.w * r2.h, iLut);
 
-    float dx[cols * rows];
-    float dy[cols * rows];
-    for (int k = 0; k < cols * rows; ++k) {
-        dx[k] = static_cast<float>(gx);
-        dy[k] = static_cast<float>(gy);
-    }
+    auto tileCost = [&](const uint8_t* rBuf, const uint8_t* iBuf, int lw, int lh,
+                        int tx, int ty, int sdx, int sdy, int step, bool useL2) -> double {
+        const int tw = lw / cols;
+        const int th = lh / rows;
+        const int pad = std::max(4, std::min(16, std::min(tw, th) / 10));
+        const int x0 = tx * tw + pad;
+        const int x1 = std::min(lw - pad, (tx + 1) * tw - pad);
+        const int y0 = ty * th + pad;
+        const int y1 = std::min(lh - pad, (ty + 1) * th - pad);
+        if (x1 <= x0 || y1 <= y0) return 1e300;
 
-    auto tileCost = [&](int x0, int x1, int y0, int y1, int ox, int oy) -> double {
-        const int sdx = bx + ox;
-        const int sdy = by + oy;
+        const int yStart = std::max(y0, -sdy);
+        const int yEnd = std::min(y1, lh - sdy);
+        const int xStart = std::max(x0, -sdx);
+        const int xEnd = std::min(x1, lw - sdx);
         int64_t sum = 0;
         int64_t cnt = 0;
-        const int yStart = std::max(y0, -sdy);
-        const int yEnd = std::min(y1, sh - sdy);
-        const int xStart = std::max(x0, -sdx);
-        const int xEnd = std::min(x1, sw - sdx);
-        for (int y = yStart; y < yEnd; y += 2) {
-            const uint8_t* ra = r2.g.data() + y * sw;
-            const uint8_t* rb = i2.g.data() + (y + sdy) * sw + sdx;
-            for (int x = xStart; x < xEnd; x += 2) {
-                sum += std::abs(static_cast<int>(ra[x]) - static_cast<int>(rb[x]));
+        for (int y = yStart; y < yEnd; y += step) {
+            const uint8_t* ra = rBuf + static_cast<size_t>(y) * lw;
+            const uint8_t* rb = iBuf + static_cast<size_t>(y + sdy) * lw + sdx;
+            for (int x = xStart; x < xEnd; x += step) {
+                const uint8_t va = ra[x];
+                const uint8_t vbRaw = rb[x];
+                if (diffExposure && (va < 6 || va > 249 || vbRaw < 6 || vbRaw > 249)) continue;
+                const int d = static_cast<int>(va) - static_cast<int>(diffExposure ? iLut[vbRaw] : vbRaw);
+                sum += useL2 ? (d * d) : std::abs(d);
                 cnt++;
             }
         }
-        return (cnt > 20) ? (static_cast<double>(sum) / static_cast<double>(cnt)) : 1e300;
+        return (cnt > 24) ? (static_cast<double>(sum) / static_cast<double>(cnt)) : 1e300;
     };
+
+    float mDx[kTiles];
+    float mDy[kTiles];
+    bool measured[kTiles]{};
+    int measuredCount = 0;
+
+    const int b2x = static_cast<int>(std::lround(gx * 0.25f));
+    const int b2y = static_cast<int>(std::lround(gy * 0.25f));
+    const int b1x = static_cast<int>(std::lround(gx * 0.5f));
+    const int b1y = static_cast<int>(std::lround(gy * 0.5f));
+    const int stepL2 = (r2.w >= 640) ? 2 : 1;
+    const int stepL1 = (r1.w >= 1200) ? 3 : 2;
+    const int stepL0 = (w >= 2400) ? 4 : 2;
 
     for (int ty = 0; ty < rows; ++ty) {
         for (int tx = 0; tx < cols; ++tx) {
-            const int x0 = tx * tw + 8;
-            const int x1 = std::min(sw - 8, (tx + 1) * tw - 8);
-            const int y0 = ty * th + 8;
-            const int y1 = std::min(sh - 8, (ty + 1) * th - 8);
+            const int t = ty * cols + tx;
+            mDx[t] = static_cast<float>(gx);
+            mDy[t] = static_cast<float>(gy);
+
+            // Texture check on 1/4-res proxy so sensor noise on flat walls never looks like texture.
+            const int tw2 = r2.w / cols;
+            const int th2 = r2.h / rows;
+            const int pad2 = std::max(4, std::min(16, std::min(tw2, th2) / 10));
+            const int x0 = tx * tw2 + pad2;
+            const int x1 = std::min(r2.w - pad2 - 1, (tx + 1) * tw2 - pad2);
+            const int y0 = ty * th2 + pad2;
+            const int y1 = std::min(r2.h - pad2 - 1, (ty + 1) * th2 - pad2);
             if (x1 <= x0 || y1 <= y0) continue;
 
             int64_t grad = 0;
             int64_t gCnt = 0;
-            for (int yy = y0; yy < y1; yy += 2) {
-                const uint8_t* row = r2.g.data() + yy * sw;
-                for (int xx = x0; xx < x1; xx += 2) {
-                    grad += std::abs(static_cast<int>(row[xx + 1]) - static_cast<int>(row[xx]));
+            for (int yy = y0; yy < y1; yy += stepL2) {
+                const uint8_t* row = r2.g.data() + static_cast<size_t>(yy) * r2.w;
+                const uint8_t* rowN = row + r2.w;
+                for (int xx = x0; xx < x1; xx += stepL2) {
+                    const uint8_t v = row[xx];
+                    if (diffExposure && (v < 6 || v > 249)) continue;
+                    grad += std::abs(static_cast<int>(row[xx + 1]) - static_cast<int>(v)) +
+                            std::abs(static_cast<int>(rowN[xx]) - static_cast<int>(v));
                     gCnt++;
                 }
             }
-            if (gCnt == 0 || static_cast<double>(grad) / static_cast<double>(gCnt) < 3.0) continue;
+            if (gCnt < 24 || static_cast<double>(grad) / static_cast<double>(gCnt) < 3.0) continue;
 
-            const double baseCost = tileCost(x0, x1, y0, y1, 0, 0);
-            double bestCost = baseCost;
-            int bestOx = 0;
-            int bestOy = 0;
-            for (int oy = -6; oy <= 6; oy += 2) {
-                for (int ox = -6; ox <= 6; ox += 2) {
+            // Level 2 (1/4 res): step-2 coarse then +/-1 refinement around global shift.
+            double best2 = tileCost(r2.g.data(), i2.g.data(), r2.w, r2.h, tx, ty, b2x, b2y, stepL2, false);
+            if (best2 >= 1e299) continue;
+            int ox2 = 0, oy2 = 0;
+            for (int oy = -kMaxLocalQ; oy <= kMaxLocalQ; oy += 2) {
+                for (int ox = -kMaxLocalQ; ox <= kMaxLocalQ; ox += 2) {
                     if (ox == 0 && oy == 0) continue;
-                    const double c = tileCost(x0, x1, y0, y1, ox, oy);
-                    if (c < bestCost) {
-                        bestCost = c;
-                        bestOx = ox;
-                        bestOy = oy;
+                    const double c = tileCost(r2.g.data(), i2.g.data(), r2.w, r2.h, tx, ty, b2x + ox, b2y + oy, stepL2, false);
+                    if (c < best2) { best2 = c; ox2 = ox; oy2 = oy; }
+                }
+            }
+            const int cx2 = ox2, cy2 = oy2;
+            for (int oy = cy2 - 1; oy <= cy2 + 1; ++oy) {
+                for (int ox = cx2 - 1; ox <= cx2 + 1; ++ox) {
+                    if (ox < -kMaxLocalQ || ox > kMaxLocalQ || oy < -kMaxLocalQ || oy > kMaxLocalQ) continue;
+                    if (ox == cx2 && oy == cy2) continue;
+                    const double c = tileCost(r2.g.data(), i2.g.data(), r2.w, r2.h, tx, ty, b2x + ox, b2y + oy, stepL2, false);
+                    if (c < best2) { best2 = c; ox2 = ox; oy2 = oy; }
+                }
+            }
+
+            // Level 1 (1/2 res): +/-2 refinement around 2 * level-2 shift.
+            const int c1x = clampInt((b2x + ox2) * 2, b1x - kMaxLocalQ * 2, b1x + kMaxLocalQ * 2);
+            const int c1y = clampInt((b2y + oy2) * 2, b1y - kMaxLocalQ * 2, b1y + kMaxLocalQ * 2);
+            int best1x = c1x, best1y = c1y;
+            double best1 = tileCost(r1.g.data(), i1.g.data(), r1.w, r1.h, tx, ty, c1x, c1y, stepL1, false);
+            for (int oy = -2; oy <= 2; ++oy) {
+                for (int ox = -2; ox <= 2; ++ox) {
+                    if (ox == 0 && oy == 0) continue;
+                    const int nx = c1x + ox;
+                    const int ny = c1y + oy;
+                    if (std::abs(nx - b1x) > kMaxLocalQ * 2 || std::abs(ny - b1y) > kMaxLocalQ * 2) continue;
+                    const double c = tileCost(r1.g.data(), i1.g.data(), r1.w, r1.h, tx, ty, nx, ny, stepL1, false);
+                    if (c < best1) { best1 = c; best1x = nx; best1y = ny; }
+                }
+            }
+
+            // Level 0 (full res): +/-1 L2 refinement + parabolic subpixel fit.
+            const int c0x = clampInt(best1x * 2, gx - kMaxLocalPx + 2, gx + kMaxLocalPx - 2);
+            const int c0y = clampInt(best1y * 2, gy - kMaxLocalPx + 2, gy + kMaxLocalPx - 2);
+            double grid[3][3];
+            double best0 = 1e300;
+            int bOx = 0, bOy = 0;
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    const double c = tileCost(ref, img, w, h, tx, ty, c0x + ox, c0y + oy, stepL0, true);
+                    grid[oy + 1][ox + 1] = c;
+                    if (c < best0) { best0 = c; bOx = ox; bOy = oy; }
+                }
+            }
+            if (best0 >= 1e299) continue;
+
+            const int best0x = c0x + bOx;
+            const int best0y = c0y + bOy;
+            auto fineAt = [&](int ox, int oy) -> double {
+                const int lx = (best0x + ox) - c0x;
+                const int ly = (best0y + oy) - c0y;
+                if (lx >= -1 && lx <= 1 && ly >= -1 && ly <= 1) return grid[ly + 1][lx + 1];
+                return tileCost(ref, img, w, h, tx, ty, best0x + ox, best0y + oy, stepL0, true);
+            };
+            const double cC = best0;
+            const double cL = fineAt(-1, 0);
+            const double cR = fineAt(1, 0);
+            const double cU = fineAt(0, -1);
+            const double cD = fineAt(0, 1);
+
+            double subX = 0.0;
+            if (cL < 1e299 && cR < 1e299) {
+                const double denX = cL - 2.0 * cC + cR;
+                if (denX > 1e-6) subX = clampFloat(static_cast<float>(0.5 * (cL - cR) / denX), -0.5f, 0.5f);
+            }
+            double subY = 0.0;
+            if (cU < 1e299 && cD < 1e299) {
+                const double denY = cU - 2.0 * cC + cD;
+                if (denY > 1e-6) subY = clampFloat(static_cast<float>(0.5 * (cU - cD) / denY), -0.5f, 0.5f);
+            }
+
+            // Require clear cost drop before moving >1 px off global shift so weak-contrast tiles stay anchored.
+            if (std::abs(best0x - gx) > 1 || std::abs(best0y - gy) > 1) {
+                const double baseCost = tileCost(ref, img, w, h, tx, ty, gx, gy, stepL0, true);
+                if (baseCost < 1e299 && best0 > baseCost * 0.96) {
+                    mDx[t] = static_cast<float>(gx);
+                    mDy[t] = static_cast<float>(gy);
+                    measured[t] = true;
+                    measuredCount++;
+                    continue;
+                }
+            }
+            mDx[t] = static_cast<float>(best0x + subX);
+            mDy[t] = static_cast<float>(best0y + subY);
+            measured[t] = true;
+            measuredCount++;
+        }
+    }
+
+    // 2-pass IRLS 2D affine regularization: fills flat corner tiles cleanly and rejects moving-object spikes.
+    bool hasAffine = false;
+    double cxFit[3] = {static_cast<double>(gx), 0.0, 0.0};
+    double cyFit[3] = {static_cast<double>(gy), 0.0, 0.0};
+    if (measuredCount >= 4) {
+        double wt[kTiles];
+        for (int t = 0; t < kTiles; ++t) wt[t] = measured[t] ? 1.0 : 0.0;
+        for (int iter = 0; iter < 2; ++iter) {
+            double ata[3][3] = {};
+            double bx[3] = {};
+            double by[3] = {};
+            for (int ty = 0; ty < rows; ++ty) {
+                for (int tx = 0; tx < cols; ++tx) {
+                    const int t = ty * cols + tx;
+                    if (wt[t] <= 0.0) continue;
+                    const double bVec[3] = {1.0, static_cast<double>(tx) - 1.5, static_cast<double>(ty) - 1.0};
+                    for (int r = 0; r < 3; ++r) {
+                        bx[r] += wt[t] * bVec[r] * mDx[t];
+                        by[r] += wt[t] * bVec[r] * mDy[t];
+                        for (int c = 0; c < 3; ++c) ata[r][c] += wt[t] * bVec[r] * bVec[c];
                     }
                 }
             }
-            const int cx = bestOx;
-            const int cy = bestOy;
-            for (int oy = cy - 1; oy <= cy + 1; ++oy) {
-                for (int ox = cx - 1; ox <= cx + 1; ++ox) {
-                    if (ox < -6 || ox > 6 || oy < -6 || oy > 6) continue;
-                    const double c = tileCost(x0, x1, y0, y1, ox, oy);
-                    if (c < bestCost) {
-                        bestCost = c;
-                        bestOx = ox;
-                        bestOy = oy;
+            if (!solve3x3(ata, bx, cxFit) || !solve3x3(ata, by, cyFit)) {
+                hasAffine = false;
+                break;
+            }
+            hasAffine = true;
+            if (iter == 0) {
+                for (int ty = 0; ty < rows; ++ty) {
+                    for (int tx = 0; tx < cols; ++tx) {
+                        const int t = ty * cols + tx;
+                        if (!measured[t]) continue;
+                        const double u = static_cast<double>(tx) - 1.5;
+                        const double v = static_cast<double>(ty) - 1.0;
+                        const double px = cxFit[0] + cxFit[1] * u + cxFit[2] * v;
+                        const double py = cyFit[0] + cyFit[1] * u + cyFit[2] * v;
+                        const double r2d = (mDx[t] - px) * (mDx[t] - px) + (mDy[t] - py) * (mDy[t] - py);
+                        wt[t] = 1.0 / (1.0 + r2d * 0.0625);
                     }
                 }
-            }
-            if (bestCost < baseCost * 0.94) {
-                dx[ty * cols + tx] = static_cast<float>(gx + bestOx * 4);
-                dy[ty * cols + tx] = static_cast<float>(gy + bestOy * 4);
             }
         }
     }
 
-    for (int ty = 0; ty < rows; ++ty) {
-        for (int tx = 0; tx < cols; ++tx) {
-            float ax = 0.0f;
-            float ay = 0.0f;
-            float ws = 0.0f;
-            for (int oy = -1; oy <= 1; ++oy) {
-                for (int ox = -1; ox <= 1; ++ox) {
-                    const int nx = clampInt(tx + ox, 0, cols - 1);
-                    const int ny = clampInt(ty + oy, 0, rows - 1);
-                    const float wgt = (ox == 0 && oy == 0) ? 4.0f : 1.0f;
-                    ax += dx[ny * cols + nx] * wgt;
-                    ay += dy[ny * cols + nx] * wgt;
-                    ws += wgt;
+    const float minDx = static_cast<float>(gx - kMaxLocalPx);
+    const float maxDx = static_cast<float>(gx + kMaxLocalPx);
+    const float minDy = static_cast<float>(gy - kMaxLocalPx);
+    const float maxDy = static_cast<float>(gy + kMaxLocalPx);
+
+    if (hasAffine) {
+        for (int ty = 0; ty < rows; ++ty) {
+            for (int tx = 0; tx < cols; ++tx) {
+                const int t = ty * cols + tx;
+                const double u = static_cast<double>(tx) - 1.5;
+                const double v = static_cast<double>(ty) - 1.0;
+                const float px = static_cast<float>(cxFit[0] + cxFit[1] * u + cxFit[2] * v);
+                const float py = static_cast<float>(cyFit[0] + cyFit[1] * u + cyFit[2] * v);
+                float fx = mDx[t];
+                float fy = mDy[t];
+                if (!measured[t]) {
+                    fx = px;
+                    fy = py;
+                } else {
+                    const float dist = std::hypot(fx - px, fy - py);
+                    if (dist > 5.0f) {
+                        fx = px;
+                        fy = py;
+                    } else {
+                        fx = 0.80f * fx + 0.20f * px;
+                        fy = 0.80f * fy + 0.20f * py;
+                    }
                 }
+                outDx[t] = clampFloat(fx, minDx, maxDx);
+                outDy[t] = clampFloat(fy, minDy, maxDy);
             }
-            outDx[ty * cols + tx] = ax / ws;
-            outDy[ty * cols + tx] = ay / ws;
+        }
+    } else {
+        for (int ty = 0; ty < rows; ++ty) {
+            for (int tx = 0; tx < cols; ++tx) {
+                float ax = 0.0f;
+                float ay = 0.0f;
+                float ws = 0.0f;
+                for (int oy = -1; oy <= 1; ++oy) {
+                    for (int ox = -1; ox <= 1; ++ox) {
+                        const int nx = clampInt(tx + ox, 0, cols - 1);
+                        const int ny = clampInt(ty + oy, 0, rows - 1);
+                        const float wgt = (ox == 0 && oy == 0) ? 4.0f : 1.0f;
+                        ax += mDx[ny * cols + nx] * wgt;
+                        ay += mDy[ny * cols + nx] * wgt;
+                        ws += wgt;
+                    }
+                }
+                outDx[ty * cols + tx] = clampFloat(ax / ws, minDx, maxDx);
+                outDy[ty * cols + tx] = clampFloat(ay / ws, minDy, maxDy);
+            }
         }
     }
 }
@@ -375,6 +610,30 @@ double centerSharpnessImpl(const uint8_t* g, int w, int h) {
 
 namespace {
 
+// Exact 16-bit fixed-point bilinear interpolation on packed ARGB pixels (wx, wy in 0..256).
+inline int32_t bilerpArgb(
+    uint32_t c00,
+    uint32_t c10,
+    uint32_t c01,
+    uint32_t c11,
+    uint32_t wx,
+    uint32_t wy
+) {
+    const uint32_t omx = 256u - wx;
+    const uint32_t omy = 256u - wy;
+    const uint32_t w00 = omx * omy;
+    const uint32_t w10 = wx * omy;
+    const uint32_t w01 = omx * wy;
+    const uint32_t w11 = wx * wy;
+    const uint32_t r = (((c00 >> 16) & 255u) * w00 + ((c10 >> 16) & 255u) * w10 +
+                        ((c01 >> 16) & 255u) * w01 + ((c11 >> 16) & 255u) * w11 + 32768u) >> 16;
+    const uint32_t g = (((c00 >> 8) & 255u) * w00 + ((c10 >> 8) & 255u) * w10 +
+                        ((c01 >> 8) & 255u) * w01 + ((c11 >> 8) & 255u) * w11 + 32768u) >> 16;
+    const uint32_t b = ((c00 & 255u) * w00 + (c10 & 255u) * w10 +
+                        (c01 & 255u) * w01 + (c11 & 255u) * w11 + 32768u) >> 16;
+    return static_cast<int32_t>((255u << 24) | (r << 16) | (g << 8) | b);
+}
+
 void warpStripImpl(
     const int32_t* raw,
     int w,
@@ -390,16 +649,42 @@ void warpStripImpl(
     int32_t* out
 ) {
     const int rawRows = s1 - s0;
+    const float maxX = static_cast<float>(w - 1);
+    const float maxH = static_cast<float>(h - 1);
+    const float maxRawY = static_cast<float>(rawRows - 1);
+
     if (cols == 1 && rows == 1) {
         const float dxf = fdx[0];
         const float dyf = fdy[0];
+        const float rdx = std::round(dxf);
+        const float rdy = std::round(dyf);
+        if (std::fabs(dxf - rdx) < 1e-3f && std::fabs(dyf - rdy) < 1e-3f) {
+            const int idx = static_cast<int>(rdx);
+            const int idy = static_cast<int>(rdy);
+            for (int y = y0; y < y1; ++y) {
+                const int sy = clampInt(clampInt(y + idy, 0, h - 1) - s0, 0, rawRows - 1);
+                const int32_t* srcRow = raw + sy * w;
+                int32_t* dstRow = out + (y - y0) * w;
+                for (int x = 0; x < w; ++x) {
+                    dstRow[x] = srcRow[clampInt(x + idx, 0, w - 1)];
+                }
+            }
+            return;
+        }
         for (int y = y0; y < y1; ++y) {
-            const int sy = clampInt(clampInt(static_cast<int>(y + dyf + 0.5f), 0, h - 1) - s0, 0, rawRows - 1);
-            const int32_t* srcRow = raw + sy * w;
+            const float fy = clampFloat(clampFloat(static_cast<float>(y) + dyf, 0.0f, maxH) - static_cast<float>(s0), 0.0f, maxRawY);
+            const int sy0 = static_cast<int>(fy);
+            const int sy1 = (sy0 + 1 < rawRows) ? (sy0 + 1) : sy0;
+            const uint32_t wy = static_cast<uint32_t>((fy - static_cast<float>(sy0)) * 256.0f + 0.5f);
+            const uint32_t* row0 = reinterpret_cast<const uint32_t*>(raw + sy0 * w);
+            const uint32_t* row1 = reinterpret_cast<const uint32_t*>(raw + sy1 * w);
             int32_t* dstRow = out + (y - y0) * w;
             for (int x = 0; x < w; ++x) {
-                const int sx = clampInt(static_cast<int>(x + dxf + 0.5f), 0, w - 1);
-                dstRow[x] = srcRow[sx];
+                const float fx = clampFloat(static_cast<float>(x) + dxf, 0.0f, maxX);
+                const int sx0 = static_cast<int>(fx);
+                const int sx1 = (sx0 + 1 < w) ? (sx0 + 1) : sx0;
+                const uint32_t wx = static_cast<uint32_t>((fx - static_cast<float>(sx0)) * 256.0f + 0.5f);
+                dstRow[x] = bilerpArgb(row0[sx0], row0[sx1], row1[sx0], row1[sx1], wx, wy);
             }
         }
         return;
@@ -418,6 +703,10 @@ void warpStripImpl(
         xt[x] = u - static_cast<float>(i0);
     }
 
+    std::vector<float> rowDx(static_cast<size_t>(cols));
+    std::vector<float> rowDy(static_cast<size_t>(cols));
+    const uint32_t* rawU = reinterpret_cast<const uint32_t*>(raw);
+
     for (int y = y0; y < y1; ++y) {
         const float v = clampFloat((y + 0.5f) * static_cast<float>(rows) / static_cast<float>(h) - 0.5f, 0.0f, maxRow);
         const int yi0 = static_cast<int>(std::floor(v));
@@ -426,47 +715,33 @@ void warpStripImpl(
         const float omtY = 1.0f - ty;
         const int r0 = yi0 * cols;
         const int r1 = yi1 * cols;
+        for (int c = 0; c < cols; ++c) {
+            rowDx[c] = fdx[r0 + c] * omtY + fdx[r1 + c] * ty;
+            rowDy[c] = fdy[r0 + c] * omtY + fdy[r1 + c] * ty;
+        }
         int32_t* dstRow = out + (y - y0) * w;
+        const float yf = static_cast<float>(y);
         for (int x = 0; x < w; ++x) {
             const int a = xi0[x];
             const int b = xi1[x];
             const float tx = xt[x];
-            const float omtX = 1.0f - tx;
-            const float w00 = omtX * omtY;
-            const float w10 = tx * omtY;
-            const float w01 = omtX * ty;
-            const float w11 = tx * ty;
-            const float dxf = fdx[r0 + a] * w00 + fdx[r0 + b] * w10 + fdx[r1 + a] * w01 + fdx[r1 + b] * w11;
-            const float dyf = fdy[r0 + a] * w00 + fdy[r0 + b] * w10 + fdy[r1 + a] * w01 + fdy[r1 + b] * w11;
-            const int sx = clampInt(static_cast<int>(x + dxf + 0.5f), 0, w - 1);
-            const int sy = clampInt(clampInt(static_cast<int>(y + dyf + 0.5f), 0, h - 1) - s0, 0, rawRows - 1);
-            dstRow[x] = raw[sy * w + sx];
+            const float dxf = rowDx[a] + (rowDx[b] - rowDx[a]) * tx;
+            const float dyf = rowDy[a] + (rowDy[b] - rowDy[a]) * tx;
+
+            const float fx = clampFloat(static_cast<float>(x) + dxf, 0.0f, maxX);
+            const float fy = clampFloat(clampFloat(yf + dyf, 0.0f, maxH) - static_cast<float>(s0), 0.0f, maxRawY);
+            const int sx0 = static_cast<int>(fx);
+            const int sy0 = static_cast<int>(fy);
+            const int sx1 = (sx0 + 1 < w) ? (sx0 + 1) : sx0;
+            const int sy1 = (sy0 + 1 < rawRows) ? (sy0 + 1) : sy0;
+            const uint32_t wx = static_cast<uint32_t>((fx - static_cast<float>(sx0)) * 256.0f + 0.5f);
+            const uint32_t wy = static_cast<uint32_t>((fy - static_cast<float>(sy0)) * 256.0f + 0.5f);
+            const uint32_t* src0 = rawU + static_cast<size_t>(sy0) * w;
+            const uint32_t* src1 = rawU + static_cast<size_t>(sy1) * w;
+            dstRow[x] = bilerpArgb(src0[sx0], src0[sx1], src1[sx0], src1[sx1], wx, wy);
         }
     }
 }
-
-// Solves a 3x3 linear system A*x = b via Cramer's rule for affine tile-field fitting.
-bool solve3x3(const double a[3][3], const double b[3], double x[3]) {
-    const double det =
-        a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
-        a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
-        a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
-    if (std::fabs(det) < 1e-6) return false;
-    const double invDet = 1.0 / det;
-    for (int col = 0; col < 3; ++col) {
-        double m[3][3];
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 3; ++c) m[r][c] = (c == col) ? b[r] : a[r][c];
-        }
-        const double d =
-            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
-            m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
-            m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-        x[col] = d * invDet;
-    }
-    return true;
-}
-
 
 }  // namespace
 
