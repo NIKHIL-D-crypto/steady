@@ -91,6 +91,7 @@ private enum class RawMode(val label: String, val tag: String) {
     SINGLE("RAW", "RAW"),
     PLUS_JPEG("RAW+JPG", "RAW+JPG"),
     STACK("RAW STACK", "RAWSTACK"),
+    HDR("RAW HDR", "RAWHDR"),
 }
 
 class MainActivity : ComponentActivity() {
@@ -1032,6 +1033,7 @@ class MainActivity : ComponentActivity() {
         if (rawSupported) add(RawMode.SINGLE)
         if (rawJpegSupported) add(RawMode.PLUS_JPEG)
         if (rawSupported) add(RawMode.STACK)
+        if (rawSupported) add(RawMode.HDR)
     }
 
     private fun activeRawMode(): RawMode {
@@ -1331,7 +1333,7 @@ class MainActivity : ComponentActivity() {
                     .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
                     .setJpegQuality(97)
                     .build()
-                activeRaw == RawMode.STACK && rawSupported -> buildRawStackCapture()
+                (activeRaw == RawMode.STACK || activeRaw == RawMode.HDR) && rawSupported -> buildRawStackCapture()
                 rawSupported -> {
                     if (activeRaw == RawMode.PLUS_JPEG) activeRaw = RawMode.SINGLE
                     ImageCapture.Builder()
@@ -1420,6 +1422,7 @@ class MainActivity : ComponentActivity() {
             Shot.RAW -> when (boundRawMode) {
                 RawMode.PLUS_JPEG -> "Photo mode: RAW+JPEG (DNG + preview JPEG)"
                 RawMode.STACK -> "Photo mode: RAW STACK (4-frame 16-bit Bayer stack)"
+                RawMode.HDR -> "Photo mode: RAW HDR (3-frame 14-bit linear Bayer HDR)"
                 RawMode.SINGLE -> "Photo mode: RAW (unprocessed DNG)"
             }
             else -> when (boundHdrEngine) {
@@ -1482,18 +1485,33 @@ class MainActivity : ComponentActivity() {
     private fun shootRaw() {
         val cap = photo ?: return
         if (busy) return
+        if (boundRawMode == RawMode.HDR && proOn && (isoBar.progress > 0 || shutterBar.progress > 0)) {
+            showStatus("Set ISO & Shutter to AUTO (or PRO OFF) before shooting RAW HDR.")
+            return
+        }
+        val cam = camera
+        if (boundRawMode == RawMode.HDR && cam == null) return
         busy = true
         updateShutterVisual()
         meter.start(boundRawMode.tag)
-        if (boundRawMode == RawMode.STACK) {
-            val chars = runCatching { backCamera() }.getOrNull()
-            if (chars == null) {
-                finishPhoto("RAW stack failed: camera characteristics unreadable")
-                return
+        when (boundRawMode) {
+            RawMode.STACK -> {
+                val chars = runCatching { backCamera() }.getOrNull()
+                if (chars == null) {
+                    finishPhoto("RAW stack failed: camera characteristics unreadable")
+                    return
+                }
+                RawStackShooter(this, cap, chars, rawResultCache, handler, { showStatus(it) }) { finishPhoto(it) }.start()
             }
-            RawStackShooter(this, cap, chars, rawResultCache, handler, { showStatus(it) }) { finishPhoto(it) }.start()
-        } else {
-            RawShooter(
+            RawMode.HDR -> {
+                val chars = runCatching { backCamera() }.getOrNull()
+                if (chars == null) {
+                    finishPhoto("RAW HDR failed: camera characteristics unreadable")
+                    return
+                }
+                RawHdrShooter(this, cam!!, cap, chars, rawResultCache, handler, { showStatus(it) }) { finishPhoto(it) }.start()
+            }
+            else -> RawShooter(
                 this, cap, handler, mainExecutor, { showStatus(it) }, { finishPhoto(it) },
                 boundRawMode == RawMode.PLUS_JPEG
             ).start()
