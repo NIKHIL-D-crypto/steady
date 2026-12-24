@@ -1,7 +1,6 @@
 package app.steady
 
 import android.Manifest
-import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
@@ -16,7 +15,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.text.method.ScrollingMovementMethod
-import android.util.Size
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -34,54 +32,13 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.OptIn
-import androidx.camera.camera2.interop.Camera2Interop
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
-import androidx.camera.core.Camera
-import androidx.camera.core.CameraEffect
-import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
-import androidx.camera.core.ImageCapture
-import androidx.camera.core.Preview
-import androidx.camera.core.UseCaseGroup
-import androidx.camera.core.resolutionselector.AspectRatioStrategy
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
-import androidx.camera.extensions.ExtensionMode
-import androidx.camera.extensions.ExtensionSessionConfig
-import androidx.camera.extensions.ExtensionsManager
-import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.MediaStoreOutputOptions
-import androidx.camera.video.Recorder
 import androidx.camera.video.Recording
-import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
-import androidx.core.util.Consumer
 import kotlin.math.max
 import kotlin.math.min
-
-// Best first: the phone's own stabilizer if it has one, else ours (it measures shake in the picture), else none.
-private enum class Stab(val label: String) {
-    OS_BOTH("phone's own, on for preview and video"),
-    OS_VIDEO("phone's own, on for video only (preview may not be stabilized)"),
-    OWN("Steady's own, measured from the picture"),
-    OFF("off (not supported, or refused, by this phone)")
-}
-
-private enum class HdrEngine(val label: String, val tag: String) {
-    STEADY("STEADY", "HDR"),
-    ULTRA_HDR("ULTRA HDR", "UHDR"),
-    OEM_HDR("OEM HDR", "OEMHDR"),
-    OEM_NIGHT("OEM NIGHT", "NIGHT"),
-}
-
-private enum class RawMode(val label: String, val tag: String) {
-    SINGLE("RAW", "RAW"),
-    PLUS_JPEG("RAW+JPG", "RAW+JPG"),
-    STACK("RAW STACK", "RAWSTACK"),
-    HDR("RAW HDR", "RAWHDR"),
-}
 
 class MainActivity : ComponentActivity() {
     // Palette: dark glass camera chrome with warm amber accents and crimson video shutter.
@@ -122,47 +79,45 @@ class MainActivity : ComponentActivity() {
     private lateinit var importBar: ProgressBar
 
     private val pro = ProControls()
-    private var camera: Camera? = null
     private val prefs by lazy { getSharedPreferences("steady", MODE_PRIVATE) }
     private var showInfo = false
     private var cropPct = 10
     private var blurPct = 65
     private var teleportZoom = 20
-    private lateinit var video: VideoCapture<Recorder>
-    private var cameraProvider: ProcessCameraProvider? = null
     private var recording: Recording? = null
-    private var processor: StabilizerProcessor? = null
-    private var stabLine = ""
-    private var extensionsLine = ""
-    private var extensionsProbed = false
-    private var extensionsManager: ExtensionsManager? = null
-    private var oemHdrAvailable = false
-    private var oemNightAvailable = false
-    private var ultraHdrSupported = false
-    private var rawSupported = false
-    private var rawJpegSupported = false
-    private var rawMode = RawMode.PLUS_JPEG
-    private var boundRawMode = RawMode.SINGLE
     private val rawResultCache = RawResultCache()
-    private var hdrEngine = HdrEngine.STEADY
-    private var boundHdrEngine = HdrEngine.STEADY
     private var metrics = ""
     private var message = ""
     private var powerLine = ""
     private val meter by lazy { PowerMeter(this) }
-    private var boundRotation = -1
-    private var ownAllowed = true // false once Steady's stabilizer drew nothing on this phone
-    private var preferSteadyStab = false
-    private var osStabAvailable = false
-    private var boundStab = Stab.OFF
     private var enhance = Enhance.LIGHT
     private var shot = Shot.VIDEO
-    private var photo: ImageCapture? = null
     private var busy = false // a photo capture or merge is running
     private var look = Look.NONE
     private var shutterReady = false
 
     private val handler = Handler(Looper.getMainLooper())
+    private val session by lazy {
+        CameraSession(
+            context = this,
+            lifecycleOwner = this,
+            surfaceProvider = { previewView.surfaceProvider },
+            mainExecutor = mainExecutor,
+            handler = handler,
+            rawResultCache = rawResultCache,
+            screenRotation = ::screenRotation,
+            onMetrics = { metrics = it; render() },
+            onExtensionsUpdated = {
+                if (shot == Shot.HDR) {
+                    if (!busy && recording == null && session.activeHdrEngine() != session.boundHdrEngine) rebind()
+                    else showLeftAction()
+                }
+                if (showInfo) render()
+            },
+            onBound = ::onCameraBound,
+            onStatus = ::showStatus,
+        )
+    }
     private val videoImport by lazy {
         VideoImportUi(
             context = this,
@@ -280,7 +235,7 @@ class MainActivity : ComponentActivity() {
         shot = target
         updateModeTabs()
         rebind(keepStatus = false)
-        if (wasTeleport) camera?.cameraControl?.setZoomRatio(1.0f)
+        if (wasTeleport) session.camera?.cameraControl?.setZoomRatio(1.0f)
     }
 
     // Imported videos: pick one, measure its shake, then render a steadied copy into Movies/Steady.
@@ -313,31 +268,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun followRotation() {
-        if (cameraProvider == null) return
-        if (recording != null || busy || screenRotation() == boundRotation) return
+        if (recording != null || busy || !session.needsRotationRebind()) return
         rebind()
     }
 
     // Builds the camera again (new orientation, or a different mode), keeping STAB on/off and the zoom.
     private fun rebind(keepStatus: Boolean = true) {
-        val provider = cameraProvider ?: return
-        val enabled = processor?.enabled ?: true
-        val zoom = camera?.cameraInfo?.zoomState?.value?.zoomRatio
         val keep = if (keepStatus) message else ""
-        processor?.release()
-        processor = null
         metrics = ""
-        bind(provider)
-        processor?.enabled = enabled
-        showLeftAction()
+        session.rebind(shot, cropPct, look, enhance)
         if (keep.isNotEmpty() && message.isEmpty()) showStatus(keep)
-        if (shot != Shot.TELEPORT) zoom?.let { camera?.cameraControl?.setZoomRatio(it) }
     }
 
     private val askPermissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
             if (granted[Manifest.permission.CAMERA] == true) {
-                startCamera()
+                session.start(shot, cropPct, look, enhance)
             } else {
                 showStatus("Steady needs camera permission.")
             }
@@ -351,15 +297,15 @@ class MainActivity : ComponentActivity() {
         teleportZoom = prefs.getInt("teleport_zoom", 20).coerceIn(15, 60)
         enhance = Enhance.entries.getOrElse(prefs.getInt("enhance", 1)) { Enhance.LIGHT }
         look = Look.entries.getOrElse(prefs.getInt("look", 0)) { Look.NONE }
-        rawMode = if (prefs.contains("raw_mode")) {
+        session.rawMode = if (prefs.contains("raw_mode")) {
             RawMode.entries.getOrElse(prefs.getInt("raw_mode", 0)) { RawMode.SINGLE }
         } else if (prefs.getBoolean("raw_plus_jpeg", true)) {
             RawMode.PLUS_JPEG
         } else {
             RawMode.SINGLE
         }
-        preferSteadyStab = prefs.getBoolean("prefer_steady_stab", false)
-        hdrEngine = HdrEngine.entries.getOrElse(prefs.getInt("hdr_engine", 0)) { HdrEngine.STEADY }
+        session.preferSteadyStab = prefs.getBoolean("prefer_steady_stab", false)
+        session.hdrEngine = HdrEngine.entries.getOrElse(prefs.getInt("hdr_engine", 0)) { HdrEngine.STEADY }
 
         previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
 
@@ -398,7 +344,7 @@ class MainActivity : ComponentActivity() {
             prefs.edit().putInt("look", look.ordinal).apply()
             lookButton.text = if (look == Look.NONE) "LOOK" else look.label
             stylePill(lookButton, look != Look.NONE)
-            processor?.look = look
+            session.processor?.look = look
         }
         stylePill(lookButton, look != Look.NONE)
 
@@ -407,7 +353,7 @@ class MainActivity : ComponentActivity() {
             prefs.edit().putInt("enhance", enhance.ordinal).apply()
             enhButton.text = "ENH " + enhance.label
             stylePill(enhButton, enhance != Enhance.OFF)
-            processor?.enhance = enhance
+            session.processor?.enhance = enhance
         }
         stylePill(enhButton, enhance != Enhance.OFF)
 
@@ -423,21 +369,21 @@ class MainActivity : ComponentActivity() {
             if (recording != null || busy) return@makePill
             when (shot) {
                 Shot.VIDEO -> {
-                    val p = processor
+                    val p = session.processor
                     if (p != null) {
                         if (p.enabled) {
                             p.enabled = false
                             showLeftAction()
-                        } else if (osStabAvailable) {
-                            preferSteadyStab = false
+                        } else if (session.osStabAvailable) {
+                            session.preferSteadyStab = false
                             prefs.edit().putBoolean("prefer_steady_stab", false).apply()
                             rebind(keepStatus = false)
                         } else {
                             p.enabled = true
                             showLeftAction()
                         }
-                    } else if (osStabAvailable && ownAllowed) {
-                        preferSteadyStab = true
+                    } else if (session.osStabAvailable && session.ownAllowed) {
+                        session.preferSteadyStab = true
                         prefs.edit().putBoolean("prefer_steady_stab", true).apply()
                         rebind(keepStatus = false)
                     }
@@ -455,20 +401,20 @@ class MainActivity : ComponentActivity() {
                     showLeftAction()
                 }
                 Shot.HDR -> {
-                    val opts = availableHdrEngines()
+                    val opts = session.availableHdrEngines()
                     if (opts.size > 1) {
-                        val cur = opts.indexOf(boundHdrEngine).coerceAtLeast(0)
-                        hdrEngine = opts[(cur + 1) % opts.size]
-                        prefs.edit().putInt("hdr_engine", hdrEngine.ordinal).apply()
+                        val cur = opts.indexOf(session.boundHdrEngine).coerceAtLeast(0)
+                        session.hdrEngine = opts[(cur + 1) % opts.size]
+                        prefs.edit().putInt("hdr_engine", session.hdrEngine.ordinal).apply()
                         rebind(keepStatus = false)
                     }
                 }
                 Shot.RAW -> {
-                    val opts = availableRawModes()
+                    val opts = session.availableRawModes()
                     if (opts.size > 1) {
-                        val cur = opts.indexOf(boundRawMode).coerceAtLeast(0)
-                        rawMode = opts[(cur + 1) % opts.size]
-                        prefs.edit().putInt("raw_mode", rawMode.ordinal).apply()
+                        val cur = opts.indexOf(session.boundRawMode).coerceAtLeast(0)
+                        session.rawMode = opts[(cur + 1) % opts.size]
+                        prefs.edit().putInt("raw_mode", session.rawMode.ordinal).apply()
                         rebind(keepStatus = false)
                     }
                 }
@@ -521,7 +467,7 @@ class MainActivity : ComponentActivity() {
 
         lightLabel = makeSliderLabel("EV +0.0")
         lightBar = makeSlider(-12, 12, 0) { value, fromUser ->
-            if (fromUser) camera?.cameraControl?.setExposureCompensationIndex(value)
+            if (fromUser) session.camera?.cameraControl?.setExposureCompensationIndex(value)
             showLight(value)
         }
         lightBar.isEnabled = false
@@ -661,9 +607,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        camera?.cameraControl?.setExposureCompensationIndex(0)
+        session.camera?.cameraControl?.setExposureCompensationIndex(0)
         lightBar.progress = 0
-        pro.clear(camera)
+        pro.clear(session.camera)
         super.onPause()
     }
 
@@ -683,7 +629,7 @@ class MainActivity : ComponentActivity() {
         videoImport.release()
         handler.removeCallbacksAndMessages(null)
         rawResultCache.clear()
-        processor?.release()
+        session.release()
         super.onDestroy()
     }
 
@@ -697,7 +643,7 @@ class MainActivity : ComponentActivity() {
                 .trim()
         }
         val lines = if (showInfo) {
-            listOf(stabLine, extensionsLine, metrics, powerLine, visibleMsg, "(long-press info to copy)")
+            listOf(session.stabLine, session.extensionsLine, metrics, powerLine, visibleMsg, "(long-press info to copy)")
         } else {
             listOf(visibleMsg)
         }
@@ -714,7 +660,7 @@ class MainActivity : ComponentActivity() {
         cropPct = pct
         prefs.edit().putInt("crop", pct).apply()
         cropLabel.text = "Crop $pct%"
-        processor?.zoom = 1f + pct / 100f
+        session.processor?.zoom = 1f + pct / 100f
     }
 
     private fun setBlur(pct: Int) {
@@ -728,18 +674,18 @@ class MainActivity : ComponentActivity() {
         prefs.edit().putInt("teleport_zoom", teleportZoom).apply()
         val z = teleportZoom / 10f
         cropLabel.text = "Zoom %.1fx".format(z)
-        camera?.cameraInfo?.zoomState?.value?.let {
-            camera?.cameraControl?.setZoomRatio(z.coerceIn(it.minZoomRatio, it.maxZoomRatio))
+        session.camera?.cameraInfo?.zoomState?.value?.let {
+            session.camera?.cameraControl?.setZoomRatio(z.coerceIn(it.minZoomRatio, it.maxZoomRatio))
         }
     }
 
     private fun showLight(index: Int) {
-        val step = camera?.cameraInfo?.exposureState?.exposureCompensationStep?.toFloat() ?: 0f
+        val step = session.camera?.cameraInfo?.exposureState?.exposureCompensationStep?.toFloat() ?: 0f
         lightLabel.text = "EV %+.1f".format(index * step)
     }
 
     private fun syncProLimits() {
-        pro.syncLimits(runCatching { CameraDiagnostics.backCamera(this, camera) }.getOrNull())
+        pro.syncLimits(runCatching { CameraDiagnostics.backCamera(this, session.camera) }.getOrNull())
         proButton.isEnabled = pro.supported
         proButton.alpha = if (pro.supported) 1f else 0.35f
         isoBar.isEnabled = pro.exposureSupported
@@ -750,7 +696,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun modeUsesSecondarySlider(): Boolean =
-        (shot == Shot.VIDEO && processor != null) || shot == Shot.PORTRAIT || shot == Shot.TELEPORT
+        (shot == Shot.VIDEO && session.processor != null) || shot == Shot.PORTRAIT || shot == Shot.TELEPORT
 
     private fun updateProVisibility() {
         proButton.text = if (pro.enabled) "PRO ON" else "PRO"
@@ -770,13 +716,13 @@ class MainActivity : ComponentActivity() {
 
     private fun applyPro() {
         updateProLabels()
-        pro.apply(camera, shot, isoBar.progress, shutterBar.progress, focusBar.progress)
+        pro.apply(session.camera, shot, isoBar.progress, shutterBar.progress, focusBar.progress)
     }
 
     private fun watchGestures() {
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                val cam = camera ?: return true
+                val cam = session.camera ?: return true
                 val zoom = cam.cameraInfo.zoomState.value ?: return true
                 val ratio = zoom.zoomRatio * detector.scaleFactor
                 val clamped = if (shot == Shot.TELEPORT) ratio.coerceIn(1.5f, min(6.0f, zoom.maxZoomRatio))
@@ -809,8 +755,8 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "Manual focus is on", Toast.LENGTH_SHORT).show()
             return
         }
-        val cam = camera ?: return
-        val z = if (processor?.enabled == true) 1f + cropPct / 100f else 1f
+        val cam = session.camera ?: return
+        val z = if (session.processor?.enabled == true) 1f + cropPct / 100f else 1f
         val cx = previewView.width / 2f
         val cy = previewView.height / 2f
         val point = previewView.meteringPointFactory.createPoint(cx + (x - cx) / z, cy + (y - cy) / z)
@@ -821,40 +767,12 @@ class MainActivity : ComponentActivity() {
         }, mainExecutor)
     }
 
-    private fun availableHdrEngines(): List<HdrEngine> = buildList {
-        add(HdrEngine.STEADY)
-        if (ultraHdrSupported) add(HdrEngine.ULTRA_HDR)
-        if (oemHdrAvailable) add(HdrEngine.OEM_HDR)
-        if (oemNightAvailable) add(HdrEngine.OEM_NIGHT)
-    }
-
-    private fun activeHdrEngine(): HdrEngine {
-        val opts = availableHdrEngines()
-        return if (hdrEngine in opts) hdrEngine else HdrEngine.STEADY
-    }
-
-    private fun availableRawModes(): List<RawMode> = buildList {
-        if (rawSupported) add(RawMode.SINGLE)
-        if (rawJpegSupported) add(RawMode.PLUS_JPEG)
-        if (rawSupported) add(RawMode.STACK)
-        if (rawSupported) add(RawMode.HDR)
-    }
-
-    private fun activeRawMode(): RawMode {
-        val opts = availableRawModes()
-        return when {
-            opts.isEmpty() -> RawMode.SINGLE
-            rawMode in opts -> rawMode
-            else -> opts.first()
-        }
-    }
-
     private fun showLeftAction() {
         when (shot) {
             Shot.VIDEO -> {
-                val hasOwn = processor != null
-                val on = processor?.enabled != false
-                val canSwitch = osStabAvailable && ownAllowed
+                val hasOwn = session.processor != null
+                val on = session.processor?.enabled != false
+                val canSwitch = session.osStabAvailable && session.ownAllowed
                 leftAction.visibility = View.VISIBLE
                 leftAction.isEnabled = hasOwn || canSwitch
                 leftAction.alpha = if (hasOwn || canSwitch) 1f else 0.35f
@@ -867,7 +785,7 @@ class MainActivity : ComponentActivity() {
                         }
                         stylePill(leftAction, on, colGreen)
                     }
-                    boundStab == Stab.OS_BOTH || boundStab == Stab.OS_VIDEO -> {
+                    session.boundStab == Stab.OS_BOTH || session.boundStab == Stab.OS_VIDEO -> {
                         leftAction.text = "OS EIS"
                         stylePill(leftAction, true, colAmber)
                     }
@@ -885,26 +803,26 @@ class MainActivity : ComponentActivity() {
                 stylePill(leftAction, true, colAmber)
             }
             Shot.HDR -> {
-                val opts = availableHdrEngines()
+                val opts = session.availableHdrEngines()
                 if (opts.size > 1) {
                     leftAction.visibility = View.VISIBLE
                     leftAction.isEnabled = true
                     leftAction.alpha = 1f
-                    leftAction.text = boundHdrEngine.label
-                    stylePill(leftAction, boundHdrEngine != HdrEngine.STEADY, colAmber)
+                    leftAction.text = session.boundHdrEngine.label
+                    stylePill(leftAction, session.boundHdrEngine != HdrEngine.STEADY, colAmber)
                 } else {
                     leftAction.visibility = View.INVISIBLE
                     leftAction.isEnabled = false
                 }
             }
             Shot.RAW -> {
-                val opts = availableRawModes()
+                val opts = session.availableRawModes()
                 if (opts.size > 1) {
                     leftAction.visibility = View.VISIBLE
                     leftAction.isEnabled = true
                     leftAction.alpha = 1f
-                    leftAction.text = boundRawMode.label
-                    stylePill(leftAction, boundRawMode != RawMode.SINGLE, colAmber)
+                    leftAction.text = session.boundRawMode.label
+                    stylePill(leftAction, session.boundRawMode != RawMode.SINGLE, colAmber)
                 } else {
                     leftAction.visibility = View.INVISIBLE
                     leftAction.isEnabled = false
@@ -917,346 +835,51 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startCamera() {
-        val future = ProcessCameraProvider.getInstance(this)
-        future.addListener({
-            try {
-                val provider = future.get()
-                probeExtensions(provider)
-                bind(provider)
-            } catch (e: Exception) {
-                showStatus("Camera error: ${e.message}")
+    private fun onCameraBound() {
+        syncLight()
+        syncProLimits()
+        when (shot) {
+            Shot.VIDEO -> {
+                cropBar.min = 2
+                cropBar.max = 30
+                cropBar.progress = cropPct
+                cropLabel.text = "Crop $cropPct%"
+                cropBar.isEnabled = session.processor != null
             }
-        }, mainExecutor)
-    }
-
-    private fun probeExtensions(provider: ProcessCameraProvider) {
-        if (extensionsProbed) return
-        extensionsProbed = true
-        extensionsLine = "Extensions (back): checking…"
-        val future = ExtensionsManager.getInstanceAsync(this, provider)
-        future.addListener({
-            extensionsLine = try {
-                val mgr = future.get()
-                extensionsManager = mgr
-                val sel = CameraSelector.DEFAULT_BACK_CAMERA
-                oemHdrAvailable = mgr.isExtensionAvailable(sel, ExtensionMode.HDR)
-                oemNightAvailable = mgr.isExtensionAvailable(sel, ExtensionMode.NIGHT)
-                val modes = listOf(
-                    "AUTO" to ExtensionMode.AUTO,
-                    "HDR" to ExtensionMode.HDR,
-                    "NIGHT" to ExtensionMode.NIGHT,
-                    "BOKEH" to ExtensionMode.BOKEH,
-                    "RETOUCH" to ExtensionMode.FACE_RETOUCH
-                )
-                val supported = modes.filter { (_, m) -> mgr.isExtensionAvailable(sel, m) }.map { it.first }
-                "Extensions (back): " + if (supported.isEmpty()) "none" else supported.joinToString(", ")
-            } catch (e: Exception) {
-                extensionsManager = null
-                oemHdrAvailable = false
-                oemNightAvailable = false
-                "Extensions (back): unavailable (${e.message})"
+            Shot.PORTRAIT -> {
+                cropBar.min = 10
+                cropBar.max = 100
+                cropBar.progress = blurPct
+                cropLabel.text = "Blur $blurPct%"
+                cropBar.isEnabled = true
             }
-            if (shot == Shot.HDR) {
-                if (!busy && recording == null && activeHdrEngine() != boundHdrEngine) rebind()
-                else showLeftAction()
+            Shot.TELEPORT -> {
+                cropBar.min = 15
+                cropBar.max = 60
+                cropBar.progress = teleportZoom
+                setTeleportZoom(teleportZoom)
+                cropBar.isEnabled = true
             }
-            if (showInfo) render()
-        }, mainExecutor)
-    }
-
-    private fun bind(provider: ProcessCameraProvider, allowOwn: Boolean = ownAllowed) {
-        cameraProvider = provider
-        boundRotation = screenRotation()
-        val selector = CameraSelector.DEFAULT_BACK_CAMERA
-        if (shot != Shot.VIDEO) {
-            bindPhoto(provider, selector)
-            return
+            else -> {
+                cropLabel.text = "Crop $cropPct%"
+                cropBar.isEnabled = false
+            }
         }
-        val info = provider.getCameraInfo(selector)
-        val previewStab = Preview.getPreviewCapabilities(info).isStabilizationSupported
-        val videoStab = Recorder.getVideoCapabilities(info).isStabilizationSupported
-        osStabAvailable = previewStab || videoStab
-        val modes = if (preferSteadyStab && allowOwn) {
-            listOfNotNull(
-                Stab.OWN,
-                Stab.OS_BOTH.takeIf { previewStab },
-                Stab.OS_VIDEO.takeIf { videoStab },
-                Stab.OFF
-            )
-        } else {
-            listOfNotNull(
-                Stab.OS_BOTH.takeIf { previewStab },
-                Stab.OS_VIDEO.takeIf { videoStab },
-                Stab.OWN.takeIf { allowOwn },
-                Stab.OFF
-            )
-        }
-        var lastError: Exception? = null
-        for (mode in modes) {
-            val preview = Preview.Builder()
-                .apply { if (mode == Stab.OS_BOTH) setPreviewStabilizationEnabled(true) }
-                .build()
-            val capture = VideoCapture.Builder(Recorder.Builder().build())
-                .apply { if (mode == Stab.OS_VIDEO) setVideoStabilizationEnabled(true) }
-                .build()
-            preview.setSurfaceProvider(previewView.surfaceProvider)
-            var own: StabilizerProcessor? = null
-            try {
-                provider.unbindAll()
-                camera = if (mode == Stab.OWN) {
-                    val p = StabilizerProcessor(this) { line -> runOnUiThread { metrics = line; render() } }
-                    p.zoom = 1f + cropPct / 100f
-                    p.look = look
-                    p.enhance = enhance
-                    own = p
-                    val effect = object : CameraEffect(
-                        CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
-                        p.executor,
-                        p,
-                        Consumer<Throwable> { e -> runOnUiThread { metrics = "Stabilizer error: ${e.message}"; render() } }
-                    ) {}
-                    val group = UseCaseGroup.Builder().addUseCase(preview).addUseCase(capture).addEffect(effect).build()
-                    provider.bindToLifecycle(this, selector, group)
-                } else {
-                    provider.bindToLifecycle(this, selector, preview, capture)
-                }
-            } catch (e: Exception) {
-                lastError = e
-                own?.release()
-                continue
-            }
-            processor = own
-            boundStab = mode
-            video = capture
-            photo = null
-            syncLight()
-            syncProLimits()
-            stabLine = "Stabilization: ${mode.label}\n" +
-                "CameraX says: preview=$previewStab, video=$videoStab\n" +
-                CameraDiagnostics.hardwareReport(this, camera) + "\n" + CameraDiagnostics.capabilityReport(this, camera, photo) +
-                (lastError?.let { "\nRefused: ${it.message}" } ?: "")
-            cropBar.min = 2
-            cropBar.max = 30
-            cropBar.progress = cropPct
-            cropLabel.text = "Crop $cropPct%"
-            cropBar.isEnabled = own != null
-            updateProVisibility()
-            showLeftAction()
-            showStatus("")
-            shutterReady = true
-            updateShutterVisual()
-            val guarded = own
-            if (guarded != null) {
-                previewView.postDelayed({
-                    if (processor === guarded && guarded.framesDrawn == 0) {
-                        guarded.release()
-                        ownAllowed = false
-                        try {
-                            bind(provider, allowOwn = false)
-                            showStatus("Steady's stabilizer drew no picture, so it was switched off.")
-                        } catch (e: Exception) {
-                            showStatus("Camera error: ${e.message}")
-                        }
-                    }
-                }, 3000)
-            }
-            return
-        }
-        showStatus("Camera error: ${lastError?.message}")
+        updateProVisibility()
+        showLeftAction()
+        shutterReady = (shot == Shot.VIDEO) || (session.photo != null)
+        updateShutterVisual()
+        showStatus(if (shot == Shot.RAW && session.photo == null) "RAW (DNG) is not supported by CameraX on this phone." else "")
     }
 
     private fun syncLight() {
-        camera?.cameraInfo?.exposureState?.let {
+        session.camera?.cameraInfo?.exposureState?.let {
             lightBar.min = it.exposureCompensationRange.lower
             lightBar.max = it.exposureCompensationRange.upper
             lightBar.progress = it.exposureCompensationIndex
             lightBar.isEnabled = it.isExposureCompensationSupported
             showLight(it.exposureCompensationIndex)
         }
-    }
-
-    // shortcut: Kotlin photo pipelines cap capture size by device RAM until Step 3 moves merging to native C++.
-    private fun photoResolutionStrategy(directSingleShot: Boolean): ResolutionStrategy {
-        if (directSingleShot) return ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY
-        val am = getSystemService(ActivityManager::class.java)
-        val memInfo = ActivityManager.MemoryInfo()
-        am?.getMemoryInfo(memInfo)
-        val totalBytes = memInfo.totalMem
-        val largeHeapMb = am?.largeMemoryClass ?: 256
-        val target = when {
-            (totalBytes > 0L && totalBytes < 3_500_000_000L) || largeHeapMb < 256 -> Size(3264, 2448)
-            (totalBytes > 0L && totalBytes < 5_500_000_000L) || largeHeapMb < 384 -> Size(4096, 3072)
-            else -> Size(4608, 3456)
-        }
-        return ResolutionStrategy(target, ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
-    }
-
-    @OptIn(ExperimentalCamera2Interop::class)
-    private fun buildRawStackCapture(): ImageCapture {
-        val builder = ImageCapture.Builder().setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW)
-        Camera2Interop.Extender(builder).setSessionCaptureCallback(rawResultCache.callback)
-        return builder.build()
-    }
-
-    private fun buildStandardPhotoCapture(
-        fastBurst: Boolean,
-        directSingleShot: Boolean,
-        ultraHdr: Boolean = false,
-    ): ImageCapture = ImageCapture.Builder()
-        .setCaptureMode(
-            if (fastBurst) ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-            else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-        )
-        .setJpegQuality(97)
-        .apply {
-            if (ultraHdr) setOutputFormat(ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR)
-        }
-        .setResolutionSelector(
-            ResolutionSelector.Builder()
-                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                .setResolutionStrategy(photoResolutionStrategy(directSingleShot))
-                .build()
-        )
-        .build()
-
-    private fun bindPhoto(provider: ProcessCameraProvider, selector: CameraSelector) {
-        metrics = ""
-        val preview = Preview.Builder().build()
-        val info = provider.getCameraInfo(selector)
-        val formats = ImageCapture.getImageCaptureCapabilities(info).supportedOutputFormats
-        rawSupported = ImageCapture.OUTPUT_FORMAT_RAW in formats
-        rawJpegSupported = ImageCapture.OUTPUT_FORMAT_RAW_JPEG in formats
-        ultraHdrSupported = ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR in formats
-
-        var activeEngine = if (shot == Shot.HDR) activeHdrEngine() else HdrEngine.STEADY
-        var activeRaw = if (shot == Shot.RAW) activeRawMode() else RawMode.SINGLE
-        var capture: ImageCapture? = when (shot) {
-            Shot.RAW -> when {
-                activeRaw == RawMode.PLUS_JPEG && rawJpegSupported -> ImageCapture.Builder()
-                    .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
-                    .setJpegQuality(97)
-                    .build()
-                (activeRaw == RawMode.STACK || activeRaw == RawMode.HDR) && rawSupported -> buildRawStackCapture()
-                rawSupported -> {
-                    if (activeRaw == RawMode.PLUS_JPEG) activeRaw = RawMode.SINGLE
-                    ImageCapture.Builder()
-                        .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW)
-                        .build()
-                }
-                else -> null
-            }
-            Shot.HDR -> buildStandardPhotoCapture(
-                fastBurst = false,
-                directSingleShot = activeEngine != HdrEngine.STEADY,
-                ultraHdr = activeEngine == HdrEngine.ULTRA_HDR,
-            )
-            else -> buildStandardPhotoCapture(
-                fastBurst = shot == Shot.TELEPORT || shot == Shot.DETAIL,
-                directSingleShot = false,
-            )
-        }
-        preview.setSurfaceProvider(previewView.surfaceProvider)
-        try {
-            provider.unbindAll()
-            val extMode = when (activeEngine) {
-                HdrEngine.OEM_HDR -> ExtensionMode.HDR
-                HdrEngine.OEM_NIGHT -> ExtensionMode.NIGHT
-                else -> null
-            }
-            val mgr = extensionsManager
-            var boundViaExt = false
-            if (shot == Shot.HDR && extMode != null && mgr != null && capture != null &&
-                mgr.isExtensionAvailable(selector, extMode)
-            ) {
-                val extConfig = ExtensionSessionConfig(extMode, mgr, preview, capture)
-                val supported = runCatching {
-                    provider.getCameraInfo(selector, extConfig).isSessionConfigSupported(extConfig)
-                }.getOrDefault(false)
-                if (supported) {
-                    val bound = runCatching { provider.bindToLifecycle(this, selector, extConfig) }.getOrNull()
-                    if (bound != null) {
-                        camera = bound
-                        boundViaExt = true
-                    }
-                }
-                if (!boundViaExt) {
-                    // Fall back cleanly to Steady's own HDR bracket when the OEM extension rejects this config.
-                    activeEngine = HdrEngine.STEADY
-                    capture = buildStandardPhotoCapture(fastBurst = false, directSingleShot = false)
-                }
-            }
-            if (!boundViaExt) {
-                camera = if (capture != null) {
-                    try {
-                        provider.bindToLifecycle(this, selector, preview, capture)
-                    } catch (e: Exception) {
-                        when {
-                            shot == Shot.HDR && activeEngine == HdrEngine.ULTRA_HDR -> {
-                                activeEngine = HdrEngine.STEADY
-                                capture = buildStandardPhotoCapture(fastBurst = false, directSingleShot = false)
-                                provider.bindToLifecycle(this, selector, preview, capture)
-                            }
-                            shot == Shot.RAW && activeRaw == RawMode.PLUS_JPEG && rawSupported -> {
-                                activeRaw = RawMode.SINGLE
-                                capture = ImageCapture.Builder().setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW).build()
-                                provider.bindToLifecycle(this, selector, preview, capture)
-                            }
-                            else -> throw e
-                        }
-                    }
-                } else {
-                    provider.bindToLifecycle(this, selector, preview)
-                }
-            }
-        } catch (e: Exception) {
-            showStatus("Camera error: ${e.message}")
-            return
-        }
-        processor = null
-        photo = capture
-        boundRawMode = activeRaw
-        boundHdrEngine = activeEngine
-        syncLight()
-        syncProLimits()
-        stabLine = when (shot) {
-            Shot.PORTRAIT -> "Photo mode: PORTRAIT (subject bokeh blur)"
-            Shot.DETAIL -> "Photo mode: DETAIL (4-frame low-noise burst stack)"
-            Shot.TELEPORT -> "Photo mode: TELEPORT (4-frame fast telephoto stack)"
-            Shot.RAW -> when (boundRawMode) {
-                RawMode.PLUS_JPEG -> "Photo mode: RAW+JPEG (DNG + preview JPEG)"
-                RawMode.STACK -> "Photo mode: RAW STACK (4-frame 16-bit Bayer stack)"
-                RawMode.HDR -> "Photo mode: RAW HDR (3-frame 14-bit linear Bayer HDR)"
-                RawMode.SINGLE -> "Photo mode: RAW (unprocessed DNG)"
-            }
-            else -> when (boundHdrEngine) {
-                HdrEngine.ULTRA_HDR -> "Photo mode: ULTRA HDR (native JPEG_R gain map)"
-                HdrEngine.OEM_HDR -> "Photo mode: OEM HDR (CameraX Extension)"
-                HdrEngine.OEM_NIGHT -> "Photo mode: OEM NIGHT (CameraX Extension)"
-                HdrEngine.STEADY -> "Photo mode: HDR (normal, then 2 stops darker and brighter)"
-            }
-        } + "\n" + CameraDiagnostics.capabilityReport(this, camera, photo)
-        if (shot == Shot.PORTRAIT) {
-            cropBar.min = 10
-            cropBar.max = 100
-            cropBar.progress = blurPct
-            cropLabel.text = "Blur $blurPct%"
-            cropBar.isEnabled = true
-        } else if (shot == Shot.TELEPORT) {
-            cropBar.min = 15
-            cropBar.max = 60
-            cropBar.progress = teleportZoom
-            setTeleportZoom(teleportZoom)
-            cropBar.isEnabled = true
-        } else {
-            cropLabel.text = "Crop $cropPct%"
-            cropBar.isEnabled = false
-        }
-        updateProVisibility()
-        showLeftAction()
-        shutterReady = capture != null
-        updateShutterVisual()
-        showStatus(if (shot == Shot.RAW && capture == null) "RAW (DNG) is not supported by CameraX on this phone." else "")
     }
 
     private fun finishPhoto(result: String) {
@@ -1269,7 +892,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun shootDetail() {
-        val cap = photo ?: return
+        val cap = session.photo ?: return
         if (busy) return
         busy = true
         updateShutterVisual()
@@ -1278,7 +901,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun shootTeleport() {
-        val cap = photo ?: return
+        val cap = session.photo ?: return
         if (busy) return
         busy = true
         updateShutterVisual()
@@ -1287,20 +910,21 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun shootRaw() {
-        val cap = photo ?: return
+        val cap = session.photo ?: return
         if (busy) return
-        if (boundRawMode == RawMode.HDR && pro.enabled && (isoBar.progress > 0 || shutterBar.progress > 0)) {
+        val mode = session.boundRawMode
+        if (mode == RawMode.HDR && pro.enabled && (isoBar.progress > 0 || shutterBar.progress > 0)) {
             showStatus("Set ISO & Shutter to AUTO (or PRO OFF) before shooting RAW HDR.")
             return
         }
-        val cam = camera
-        if (boundRawMode == RawMode.HDR && cam == null) return
+        val cam = session.camera
+        if (mode == RawMode.HDR && cam == null) return
         busy = true
         updateShutterVisual()
-        meter.start(boundRawMode.tag)
-        when (boundRawMode) {
+        meter.start(mode.tag)
+        when (mode) {
             RawMode.STACK -> {
-                val chars = runCatching { CameraDiagnostics.backCamera(this, camera) }.getOrNull()
+                val chars = runCatching { CameraDiagnostics.backCamera(this, cam) }.getOrNull()
                 if (chars == null) {
                     finishPhoto("RAW stack failed: camera characteristics unreadable")
                     return
@@ -1308,7 +932,7 @@ class MainActivity : ComponentActivity() {
                 RawStackShooter(this, cap, chars, rawResultCache, handler, { showStatus(it) }) { finishPhoto(it) }.start()
             }
             RawMode.HDR -> {
-                val chars = runCatching { CameraDiagnostics.backCamera(this, camera) }.getOrNull()
+                val chars = runCatching { CameraDiagnostics.backCamera(this, cam) }.getOrNull()
                 if (chars == null) {
                     finishPhoto("RAW HDR failed: camera characteristics unreadable")
                     return
@@ -1317,33 +941,34 @@ class MainActivity : ComponentActivity() {
             }
             else -> RawShooter(
                 this, cap, handler, mainExecutor, { showStatus(it) }, { finishPhoto(it) },
-                boundRawMode == RawMode.PLUS_JPEG
+                mode == RawMode.PLUS_JPEG
             ).start()
         }
     }
 
     private fun shootHdr() {
-        val cam = camera ?: return
-        val cap = photo ?: return
+        val cam = session.camera ?: return
+        val cap = session.photo ?: return
         if (busy) return
-        if (boundHdrEngine == HdrEngine.STEADY && pro.enabled && (isoBar.progress > 0 || shutterBar.progress > 0)) {
+        val engine = session.boundHdrEngine
+        if (engine == HdrEngine.STEADY && pro.enabled && (isoBar.progress > 0 || shutterBar.progress > 0)) {
             showStatus("Set ISO & Shutter to AUTO (or PRO OFF) before shooting HDR.")
             return
         }
         busy = true
         updateShutterVisual()
-        meter.start(boundHdrEngine.tag)
-        if (boundHdrEngine == HdrEngine.STEADY) {
+        meter.start(engine.tag)
+        if (engine == HdrEngine.STEADY) {
             HdrShooter(this, cam, cap, handler, mainExecutor, { showStatus(it) }) { finishPhoto(it) }.start()
         } else {
             SinglePhotoShooter(
-                this, cap, boundHdrEngine.tag, boundHdrEngine.label, handler, mainExecutor, { showStatus(it) }
+                this, cap, engine.tag, engine.label, handler, mainExecutor, { showStatus(it) }
             ) { finishPhoto(it) }.start()
         }
     }
 
     private fun shootPortrait() {
-        val cap = photo ?: return
+        val cap = session.photo ?: return
         if (busy) return
         busy = true
         updateShutterVisual()
@@ -1357,6 +982,7 @@ class MainActivity : ComponentActivity() {
             active.stop()
             return
         }
+        val vid = session.video ?: return
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "STEADY_${System.currentTimeMillis()}.mp4")
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
@@ -1366,7 +992,7 @@ class MainActivity : ComponentActivity() {
             .Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
             .setContentValues(values)
             .build()
-        var pending = video.output.prepareRecording(this, output)
+        var pending = vid.output.prepareRecording(this, output)
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             pending = pending.withAudioEnabled()
         }
