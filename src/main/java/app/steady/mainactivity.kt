@@ -10,8 +10,6 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.os.Handler
@@ -37,9 +35,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
-import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2Interop
-import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraEffect
@@ -64,7 +60,6 @@ import androidx.camera.view.PreviewView
 import androidx.core.util.Consumer
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.pow
 
 // Best first: the phone's own stabilizer if it has one, else ours (it measures shake in the picture), else none.
 private enum class Stab(val label: String) {
@@ -126,14 +121,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var focusBar: SeekBar
     private lateinit var importBar: ProgressBar
 
-    private var proOn = false
-    private var proExposureSupported = false
-    private var proFocusSupported = false
-    private var isoMin = 100
-    private var isoMax = 3200
-    private var expMinNs = 100_000L
-    private var expMaxNs = 500_000_000L
-    private var maxFocusDist = 0f
+    private val pro = ProControls()
     private var camera: Camera? = null
     private val prefs by lazy { getSharedPreferences("steady", MODE_PRIVATE) }
     private var showInfo = false
@@ -578,7 +566,7 @@ class MainActivity : ComponentActivity() {
 
         // Bottom right action: PRO ON/OFF
         proButton = makePill("PRO") {
-            proOn = !proOn
+            pro.enabled = !pro.enabled
             updateProVisibility()
             applyPro()
         }
@@ -745,7 +733,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         camera?.cameraControl?.setExposureCompensationIndex(0)
         lightBar.progress = 0
-        clearProCapture()
+        pro.clear(camera)
         super.onPause()
     }
 
@@ -832,33 +820,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun syncProLimits() {
-        try {
-            val back = CameraDiagnostics.backCamera(this, camera)
-            val caps = back.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList() ?: emptyList()
-            val isoRange = back.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-            val expRange = back.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-            proExposureSupported = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps &&
-                isoRange != null && expRange != null
-            if (isoRange != null) {
-                isoMin = max(1, isoRange.lower)
-                isoMax = max(isoMin, isoRange.upper)
-            }
-            if (expRange != null) {
-                expMinNs = max(10_000L, expRange.lower)
-                expMaxNs = max(expMinNs, min(expRange.upper, 1_000_000_000L))
-            }
-            maxFocusDist = back.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-            proFocusSupported = maxFocusDist > 0f
-        } catch (_: Exception) {
-            proExposureSupported = false
-            proFocusSupported = false
-        }
-        val canPro = proExposureSupported || proFocusSupported
-        proButton.isEnabled = canPro
-        proButton.alpha = if (canPro) 1f else 0.35f
-        isoBar.isEnabled = proExposureSupported
-        shutterBar.isEnabled = proExposureSupported
-        focusBar.isEnabled = proFocusSupported
+        pro.syncLimits(runCatching { CameraDiagnostics.backCamera(this, camera) }.getOrNull())
+        proButton.isEnabled = pro.supported
+        proButton.alpha = if (pro.supported) 1f else 0.35f
+        isoBar.isEnabled = pro.exposureSupported
+        shutterBar.isEnabled = pro.exposureSupported
+        focusBar.isEnabled = pro.focusSupported
         updateProVisibility()
         applyPro()
     }
@@ -867,100 +834,24 @@ class MainActivity : ComponentActivity() {
         (shot == Shot.VIDEO && processor != null) || shot == Shot.PORTRAIT || shot == Shot.TELEPORT
 
     private fun updateProVisibility() {
-        proButton.text = if (proOn) "PRO ON" else "PRO"
-        stylePill(proButton, proOn)
-        proPanel.visibility = if (proOn) View.VISIBLE else View.GONE
-        lightRow.visibility = if (proOn) View.GONE else View.VISIBLE
-        cropRow.visibility = if (!proOn && modeUsesSecondarySlider()) View.VISIBLE else View.GONE
-    }
-
-    private fun selectedIso(): Int? {
-        val pos = isoBar.progress
-        if (pos <= 0 || !proExposureSupported) return null
-        val t = (pos - 1) / 99.0
-        return (isoMin * (isoMax.toDouble() / isoMin).pow(t)).toInt().coerceIn(isoMin, isoMax)
-    }
-
-    private fun selectedShutterNs(): Long? {
-        val pos = shutterBar.progress
-        if (pos <= 0 || !proExposureSupported) return null
-        val t = (pos - 1) / 99.0
-        return (expMinNs * (expMaxNs.toDouble() / expMinNs).pow(t)).toLong().coerceIn(expMinNs, expMaxNs)
-    }
-
-    private fun selectedFocusDiopters(): Float? {
-        val pos = focusBar.progress
-        if (pos <= 0 || !proFocusSupported) return null
-        return ((pos - 1) / 99f) * maxFocusDist
-    }
-
-    private fun formatShutter(ns: Long): String =
-        if (ns >= 500_000_000L) "%.1fs".format(ns / 1e9)
-        else "1/${max(1L, (1_000_000_000.0 / ns).toLong())}s"
-
-    private fun formatFocus(d: Float): String = when {
-        d < 0.05f -> "∞"
-        1f / d >= 1f -> "%.1fm".format(1f / d)
-        else -> "%.0fcm".format(100f / d)
+        proButton.text = if (pro.enabled) "PRO ON" else "PRO"
+        stylePill(proButton, pro.enabled)
+        proPanel.visibility = if (pro.enabled) View.VISIBLE else View.GONE
+        lightRow.visibility = if (pro.enabled) View.GONE else View.VISIBLE
+        cropRow.visibility = if (!pro.enabled && modeUsesSecondarySlider()) View.VISIBLE else View.GONE
     }
 
     private fun updateProLabels() {
-        val iso = selectedIso()
-        val ns = selectedShutterNs()
-        val focus = selectedFocusDiopters()
-        isoLabel.text = when {
-            iso != null -> "ISO $iso"
-            ns != null -> "ISO ${200.coerceIn(isoMin, isoMax)}*"
-            else -> "ISO AUTO"
-        }
-        shutterLabel.text = when {
-            ns != null -> "Shutter ${formatShutter(ns)}"
-            iso != null -> "Shutter ${formatShutter(16_666_666L.coerceIn(expMinNs, expMaxNs))}*"
-            else -> "Shutter AUTO"
-        }
-        focusLabel.text = if (focus != null) "Focus ${formatFocus(focus)}" else "Focus AF"
+        val isoPos = isoBar.progress
+        val shutterPos = shutterBar.progress
+        isoLabel.text = pro.isoLabel(isoPos, shutterPos)
+        shutterLabel.text = pro.shutterLabel(isoPos, shutterPos)
+        focusLabel.text = pro.focusLabel(focusBar.progress)
     }
 
-    @OptIn(ExperimentalCamera2Interop::class)
-    private fun clearProCapture() {
-        val cam = camera ?: return
-        runCatching { Camera2CameraControl.from(cam.cameraControl).clearCaptureRequestOptions() }
-    }
-
-    @OptIn(ExperimentalCamera2Interop::class)
     private fun applyPro() {
         updateProLabels()
-        val cam = camera ?: return
-        if (!proOn) {
-            clearProCapture()
-            return
-        }
-        val iso = selectedIso()
-        val ns = selectedShutterNs()
-        val focus = selectedFocusDiopters()
-        if (iso == null && ns == null && focus == null) {
-            clearProCapture()
-            return
-        }
-        val b = CaptureRequestOptions.Builder()
-        if (iso != null || ns != null) {
-            val useIso = iso ?: 200.coerceIn(isoMin, isoMax)
-            val useNs = ns ?: 16_666_666L.coerceIn(expMinNs, expMaxNs)
-            b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-            b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, useIso)
-            b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, useNs)
-        } else {
-            b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-        }
-        if (focus != null) {
-            b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-            b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
-        } else {
-            val af = if (shot == Shot.VIDEO) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-            else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-            b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, af)
-        }
-        runCatching { Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(b.build()) }
+        pro.apply(camera, shot, isoBar.progress, shutterBar.progress, focusBar.progress)
     }
 
     private fun watchGestures() {
@@ -995,7 +886,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun focusAt(x: Float, y: Float) {
-        if (proOn && focusBar.progress > 0) {
+        if (pro.enabled && focusBar.progress > 0) {
             Toast.makeText(this, "Manual focus is on", Toast.LENGTH_SHORT).show()
             return
         }
@@ -1479,7 +1370,7 @@ class MainActivity : ComponentActivity() {
     private fun shootRaw() {
         val cap = photo ?: return
         if (busy) return
-        if (boundRawMode == RawMode.HDR && proOn && (isoBar.progress > 0 || shutterBar.progress > 0)) {
+        if (boundRawMode == RawMode.HDR && pro.enabled && (isoBar.progress > 0 || shutterBar.progress > 0)) {
             showStatus("Set ISO & Shutter to AUTO (or PRO OFF) before shooting RAW HDR.")
             return
         }
@@ -1516,7 +1407,7 @@ class MainActivity : ComponentActivity() {
         val cam = camera ?: return
         val cap = photo ?: return
         if (busy) return
-        if (boundHdrEngine == HdrEngine.STEADY && proOn && (isoBar.progress > 0 || shutterBar.progress > 0)) {
+        if (boundHdrEngine == HdrEngine.STEADY && pro.enabled && (isoBar.progress > 0 || shutterBar.progress > 0)) {
             showStatus("Set ISO & Shutter to AUTO (or PRO OFF) before shooting HDR.")
             return
         }
