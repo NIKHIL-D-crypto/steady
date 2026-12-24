@@ -58,6 +58,13 @@ object NativeCore {
         paths: Array<String>, outPath: String, w: Int, h: Int,
         cfa: Int, blackLevel: Float, whiteLevel: Int, outRefIdx: IntArray
     ): String
+    private external fun nativeMergeRawHdr(
+        paths: Array<String>, relExp: FloatArray, outPath: String, w: Int, h: Int,
+        cfa: Int, blackLevel: Float, whiteLevel: Int, outMeta: IntArray
+    ): String
+    private external fun nativePatchHdrDng(
+        path: String, newWhiteLevel: Int, addBaselineEvCenti: Int
+    ): String
 
     fun argbToGrey(argb: IntArray, out: ByteArray, outOffset: Int, count: Int = argb.size): Boolean {
         if (!available || count <= 0 || count > argb.size || outOffset < 0 || outOffset > out.size - count) {
@@ -163,6 +170,10 @@ object NativeCore {
     }
 
     data class RawStackResult(val ok: Boolean, val refIdx: Int, val profile: String, val error: String?)
+    data class RawHdrResult(
+        val ok: Boolean, val outWhiteLevel: Int, val baselineEvCenti: Int,
+        val profile: String, val error: String?
+    )
 
     fun probeDng(path: String): String {
         if (!available) return "native unavailable"
@@ -187,6 +198,32 @@ object NativeCore {
         } else {
             RawStackResult(false, 0, "", raw)
         }
+    }
+
+    fun mergeRawHdr(
+        paths: Array<String>, relExp: FloatArray, outPath: String, w: Int, h: Int,
+        cfa: Int, blackLevel: Float, whiteLevel: Int
+    ): RawHdrResult {
+        if (!available) return RawHdrResult(false, 16383, 0, "", "native library unavailable")
+        if (paths.size < 2 || relExp.size < paths.size || outPath.isBlank() || w < 16 || h < 16) {
+            return RawHdrResult(false, 16383, 0, "", "invalid RAW HDR arguments")
+        }
+        val meta = IntArray(2)
+        val raw = runCatching {
+            nativeMergeRawHdr(paths, relExp, outPath, w, h, cfa, blackLevel, whiteLevel, meta)
+        }.getOrElse { "err: ${it.message ?: it.javaClass.simpleName}" }
+        return if (raw.startsWith("ok|")) {
+            RawHdrResult(true, meta[0], meta[1], raw.removePrefix("ok|"), null)
+        } else {
+            RawHdrResult(false, 16383, 0, "", raw)
+        }
+    }
+
+    fun patchHdrDng(path: String, newWhiteLevel: Int, addBaselineEvCenti: Int): String {
+        if (!available) return "err: native unavailable"
+        if (path.isBlank()) return "err: empty path"
+        return runCatching { nativePatchHdrDng(path, newWhiteLevel, addBaselineEvCenti) }
+            .getOrElse { "err: ${it.message ?: it.javaClass.simpleName}" }
     }
 
     // Exercises 2 full 8-pixel NEON lanes plus a 1-pixel scalar tail against Kotlin luma math.
