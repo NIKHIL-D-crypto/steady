@@ -155,8 +155,6 @@ class MainActivity : ComponentActivity() {
     private var preferSteadyStab = false
     private var osStabAvailable = false
     private var boundStab = Stab.OFF
-    private val analyzer by lazy { ShakeAnalyzer(this) }
-    private val renderer by lazy { VideoRenderer(this) }
     private var enhance = Enhance.LIGHT
     private var shot = Shot.VIDEO
     private var photo: ImageCapture? = null
@@ -164,10 +162,25 @@ class MainActivity : ComponentActivity() {
     private var look = Look.NONE
     private var shutterReady = false
 
-    private var importing = false
-    private var phase = ""
-    private var progressSource: (() -> Int)? = null
     private val handler = Handler(Looper.getMainLooper())
+    private val videoImport by lazy {
+        VideoImportUi(
+            context = this,
+            handler = handler,
+            onState = { active, canCancel ->
+                if (!active) {
+                    meter.stop()
+                    powerLine = meter.line()
+                }
+                importButton.isEnabled = canCancel || !active
+                importButton.text = if (active) "CANCEL" else "IMPORT"
+                stylePill(importButton, active, colRed)
+                importBar.visibility = if (active) View.VISIBLE else View.GONE
+            },
+            onProgress = { importBar.progress = it },
+            onStatus = { showStatus(it) },
+        )
+    }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -273,7 +286,10 @@ class MainActivity : ComponentActivity() {
     // Imported videos: pick one, measure its shake, then render a steadied copy into Movies/Steady.
     private val pickVideo =
         registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-            if (uri != null) startImport(uri)
+            if (uri != null) {
+                meter.start("IMPORT")
+                videoImport.start(uri, cropPct, enhance, look)
+            }
         }
 
     private val tickPower = object : Runnable {
@@ -316,92 +332,6 @@ class MainActivity : ComponentActivity() {
         showLeftAction()
         if (keep.isNotEmpty() && message.isEmpty()) showStatus(keep)
         if (shot != Shot.TELEPORT) zoom?.let { camera?.cameraControl?.setZoomRatio(it) }
-    }
-
-    private val pollProgress = object : Runnable {
-        override fun run() {
-            val percent = progressSource?.invoke() ?: return
-            if (percent >= 0) {
-                importBar.progress = percent
-                showStatus("$phase $percent%")
-            }
-            handler.postDelayed(this, 500)
-        }
-    }
-
-    // While importing, the IMPORT pill becomes CANCEL and the slim bar at the top tracks progress.
-    private fun setImporting(on: Boolean) {
-        importing = on
-        if (!on) {
-            meter.stop()
-            powerLine = meter.line()
-        }
-        importButton.isEnabled = true
-        importButton.text = if (on) "CANCEL" else "IMPORT"
-        stylePill(importButton, on, colRed)
-        importBar.visibility = if (on) View.VISIBLE else View.GONE
-        if (!on) startPhase("", null)
-    }
-
-    private fun startPhase(name: String, source: (() -> Int)?) {
-        phase = name
-        progressSource = source
-        importBar.progress = 0
-        handler.removeCallbacks(pollProgress)
-        if (source != null) {
-            showStatus("$name 0%")
-            handler.post(pollProgress)
-        }
-    }
-
-    private fun cancelImport() {
-        analyzer.cancel()
-        renderer.cancel()
-        setImporting(false)
-        showStatus("Import cancelled.")
-    }
-
-    private fun startImport(uri: android.net.Uri) {
-        setImporting(true)
-        meter.start("IMPORT")
-        val startMs = System.currentTimeMillis()
-        val enhanceNow = enhance
-        val lookNow = look
-        startPhase("Measuring video…") { analyzer.percent() }
-        analyzer.start(uri) { shake, error ->
-            if (!importing) return@start
-            if (shake == null || shake.timesUs.isEmpty()) {
-                setImporting(false)
-                showStatus("Import failed: ${if (shake == null) error else "no video frames found"}")
-                return@start
-            }
-            val summary = describe(shake, System.currentTimeMillis() - startMs)
-            startPhase(if (enhanceNow == Enhance.OFF && lookNow == Look.NONE) "Steadying video…" else "Steadying and enhancing video…") { renderer.percent() }
-            val plan = planCorrections(shake, 1f + cropPct / 100f)
-            renderer.start(uri, plan, enhanceNow, lookNow) { file, renderError ->
-                if (!importing) return@start
-                if (file == null) {
-                    setImporting(false)
-                    showStatus("Import failed: $renderError")
-                    return@start
-                }
-                startPhase("Saving…", null)
-                showStatus("Saving…")
-                importButton.isEnabled = false
-                val name = "STEADY_" + System.currentTimeMillis() + ".mp4"
-                Thread {
-                    val ok = saveToMovies(this, file, name)
-                    file.delete()
-                    runOnUiThread {
-                        setImporting(false)
-                        showStatus(
-                            if (ok) "Saved $name to Movies/Steady\n$summary\nEnhance: ${enhanceNow.label}, look: ${lookNow.label}"
-                            else "Saving failed"
-                        )
-                    }
-                }.start()
-            }
-        }
     }
 
     private val askPermissions =
@@ -482,7 +412,7 @@ class MainActivity : ComponentActivity() {
         stylePill(enhButton, enhance != Enhance.OFF)
 
         importButton = makePill("IMPORT") {
-            if (importing) cancelImport()
+            if (videoImport.active) videoImport.cancel()
             else pickVideo.launch(
                 PickVisualMediaRequest.Builder().setMediaType(ActivityResultContracts.PickVisualMedia.VideoOnly).build()
             )
@@ -750,8 +680,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        analyzer.cancel()
-        renderer.cancel()
+        videoImport.release()
         handler.removeCallbacksAndMessages(null)
         rawResultCache.clear()
         processor?.release()
@@ -774,16 +703,6 @@ class MainActivity : ComponentActivity() {
         }
         status.text = lines.filter { it.isNotEmpty() }.joinToString("\n")
         status.visibility = if (status.text.isEmpty()) View.GONE else View.VISIBLE
-    }
-
-    private fun describe(shake: Shake, tookMs: Long): String {
-        val n = shake.timesUs.size
-        if (n == 0) return "Import: no video frames found."
-        val avg = (0 until n).sumOf { kotlin.math.hypot(shake.dx[it], shake.dy[it]).toDouble() } / n
-        val maxRoll = shake.roll.maxOf { kotlin.math.abs(it) }
-        return "Measured %d frames in %.1f s (%.0f fps) | avg shake %.2f px | max roll %.2f°".format(
-            n, tookMs / 1000.0, n * 1000.0 / maxOf(1L, tookMs), avg, Math.toDegrees(maxRoll.toDouble())
-        )
     }
 
     private fun showStatus(msg: String) {
