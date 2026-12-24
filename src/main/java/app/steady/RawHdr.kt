@@ -4,38 +4,22 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
-import android.hardware.camera2.DngCreator
 import android.hardware.camera2.TotalCaptureResult
-import android.media.ExifInterface
 import android.os.Handler
-import android.util.Size
 import androidx.camera.core.Camera
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
-import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.channels.FileChannel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
-
-private fun hdrExifOrientation(rotationDegrees: Int): Int = when (((rotationDegrees % 360) + 360) % 360) {
-    90 -> ExifInterface.ORIENTATION_ROTATE_90
-    180 -> ExifInterface.ORIENTATION_ROTATE_180
-    270 -> ExifInterface.ORIENTATION_ROTATE_270
-    else -> ExifInterface.ORIENTATION_NORMAL
-}
 
 // Captures a 3-frame exposure-bracketed RAW_SENSOR burst (0 EV, -2 EV, +2 EV), merges linear 16-bit Bayer
 // planes natively in C++17 (raw_hdr.cpp) with 4x3 tile alignment and anti-ghosting, exports a 14-bit linear DNG
@@ -91,30 +75,6 @@ class RawHdrShooter(
         waitUntilSteady(context, handler) {
             captureStartMs = System.currentTimeMillis()
             shoot(0)
-        }
-    }
-
-    private fun writeRawPlane(plane: ImageProxy.PlaneProxy, w: Int, h: Int, dst: File) {
-        val buf = plane.buffer.duplicate()
-        buf.rewind()
-        val rowBytes = w * 2
-        val rowStride = plane.rowStride
-        if (rowStride == rowBytes) {
-            FileOutputStream(dst).channel.use { ch ->
-                buf.limit(min(buf.capacity(), rowBytes * h))
-                while (buf.hasRemaining()) {
-                    if (ch.write(buf) <= 0) break
-                }
-            }
-        } else {
-            val row = ByteArray(rowBytes)
-            BufferedOutputStream(FileOutputStream(dst), 65536).use { out ->
-                for (y in 0 until h) {
-                    buf.position(y * rowStride)
-                    buf.get(row, 0, rowBytes)
-                    out.write(row)
-                }
-            }
         }
     }
 
@@ -189,18 +149,6 @@ class RawHdrShooter(
         for (f in files) f.delete()
     }
 
-    private fun matchCaptureResult(
-        results: List<Pair<Long, TotalCaptureResult>>,
-        targetTs: Long,
-    ): Pair<TotalCaptureResult?, Long> {
-        if (results.isEmpty()) return null to -1L
-        results.firstOrNull { it.first == targetTs }?.let { return it.second to 0L }
-        val withWb = results.filter { it.second.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT) != null }
-        val pool = if (withWb.isNotEmpty()) withWb else results
-        val best = pool.minByOrNull { abs(it.first - targetTs) } ?: return null to -1L
-        return best.second to (abs(best.first - targetTs) / 1_000_000L)
-    }
-
     private fun exposureProduct(result: TotalCaptureResult?): Double? {
         if (result == null) return null
         val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return null
@@ -272,27 +220,11 @@ class RawHdrShooter(
                     } else {
                         handler.post { say("Writing 14-bit HDR DNG…") }
                         val tDng0 = System.currentTimeMillis()
-                        val rawBytes = frameW.toLong() * frameH.toLong() * 2L
-                        DngCreator(characteristics, baseResult).use { dng ->
-                            dng.setOrientation(hdrExifOrientation(rotations[0]))
-                            RandomAccessFile(mergedRaw, "r").use { raf ->
-                                val rawBuf: ByteBuffer = try {
-                                    raf.channel.map(FileChannel.MapMode.READ_ONLY, 0L, rawBytes)
-                                        .order(ByteOrder.nativeOrder())
-                                } catch (_: Throwable) {
-                                    ByteBuffer.allocateDirect(rawBytes.toInt())
-                                        .order(ByteOrder.nativeOrder())
-                                        .also { direct ->
-                                            while (direct.hasRemaining()) {
-                                                if (raf.channel.read(direct) <= 0) break
-                                            }
-                                            direct.flip()
-                                        }
-                                }
-                                FileOutputStream(dngFile).use { out ->
-                                    dng.writeByteBuffer(out, Size(frameW, frameH), rawBuf, 0L)
-                                }
-                            }
+                        FileOutputStream(dngFile).use { out ->
+                            writeDngFromRawFile(
+                                characteristics, baseResult, rotations[0],
+                                mergedRaw, frameW, frameH, out,
+                            )
                         }
                         val patchInfo = NativeCore.patchHdrDng(
                             dngFile.absolutePath,
