@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -84,6 +85,7 @@ class MainActivity : ComponentActivity() {
     private var cropPct = 10
     private var blurPct = 65
     private var teleportZoom = 20
+    private var defaultOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var recording: Recording? = null
     private val rawResultCache = RawResultCache()
     private var metrics = ""
@@ -267,6 +269,13 @@ class MainActivity : ComponentActivity() {
         return windowManager.defaultDisplay.rotation
     }
 
+    // Locks window rotation while recording or shooting a burst so PreviewView never drifts out of sync
+    // with a bound camera session that cannot rebind mid-capture.
+    private fun updateOrientationLock() {
+        val want = if (recording != null || busy) ActivityInfo.SCREEN_ORIENTATION_LOCKED else defaultOrientation
+        if (requestedOrientation != want) requestedOrientation = want
+    }
+
     private fun followRotation() {
         if (recording != null || busy || !session.needsRotationRebind()) return
         rebind()
@@ -291,6 +300,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        defaultOrientation = requestedOrientation
         showInfo = prefs.getBoolean("info", false)
         cropPct = prefs.getInt("crop", 10)
         blurPct = prefs.getInt("blur", 65)
@@ -621,6 +631,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         recording?.stop()
+        if (requestedOrientation != defaultOrientation) requestedOrientation = defaultOrientation
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         super.onStop()
     }
@@ -884,6 +895,7 @@ class MainActivity : ComponentActivity() {
 
     private fun finishPhoto(result: String) {
         busy = false
+        updateOrientationLock()
         updateShutterVisual()
         meter.stop()
         powerLine = meter.line()
@@ -895,6 +907,7 @@ class MainActivity : ComponentActivity() {
         val cap = session.photo ?: return
         if (busy) return
         busy = true
+        updateOrientationLock()
         updateShutterVisual()
         meter.start("DETAIL")
         BurstShooter(this, cap, handler, mainExecutor, { showStatus(it) }) { finishPhoto(it) }.start()
@@ -904,6 +917,7 @@ class MainActivity : ComponentActivity() {
         val cap = session.photo ?: return
         if (busy) return
         busy = true
+        updateOrientationLock()
         updateShutterVisual()
         meter.start("TELEPORT")
         TeleportShooter(this, cap, teleportZoom / 10f, handler, mainExecutor, { showStatus(it) }) { finishPhoto(it) }.start()
@@ -920,6 +934,7 @@ class MainActivity : ComponentActivity() {
         val cam = session.camera
         if (mode == RawMode.HDR && cam == null) return
         busy = true
+        updateOrientationLock()
         updateShutterVisual()
         meter.start(mode.tag)
         when (mode) {
@@ -956,6 +971,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         busy = true
+        updateOrientationLock()
         updateShutterVisual()
         meter.start(engine.tag)
         if (engine == HdrEngine.STEADY) {
@@ -971,6 +987,7 @@ class MainActivity : ComponentActivity() {
         val cap = session.photo ?: return
         if (busy) return
         busy = true
+        updateOrientationLock()
         updateShutterVisual()
         meter.start("PORTRAIT")
         PortraitShooter(this, cap, blurPct, handler, mainExecutor, { showStatus(it) }) { finishPhoto(it) }.start()
@@ -999,6 +1016,7 @@ class MainActivity : ComponentActivity() {
         recording = pending.start(mainExecutor) { event ->
             if (event is VideoRecordEvent.Finalize) {
                 recording = null
+                updateOrientationLock()
                 meter.stop()
                 powerLine = meter.line()
                 updateShutterVisual()
@@ -1009,6 +1027,7 @@ class MainActivity : ComponentActivity() {
                 followRotation()
             }
         }
+        updateOrientationLock()
         updateShutterVisual()
         meter.start("REC")
     }
