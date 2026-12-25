@@ -5,8 +5,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
+#include <string>
 #include <unistd.h>
 #include <vector>
+
+#if __has_include(<vulkan/vulkan.h>)
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#define STEADY_HAS_VULKAN_HEADER 1
+#else
+#define STEADY_HAS_VULKAN_HEADER 0
+#endif
 
 #include "steady_common.h"
 
@@ -1241,4 +1251,292 @@ Java_app_steady_NativeCore_nativeWarpStrip(
     env->ReleaseFloatArrayElements(dy, dyPtr, JNI_ABORT);
     env->ReleaseFloatArrayElements(dx, dxPtr, JNI_ABORT);
     env->ReleaseIntArrayElements(raw, rawPtr, JNI_ABORT);
+}
+
+
+namespace {
+
+// Dynamic NDK Vulkan compute feasibility probe (zero link-time libvulkan.so dependency):
+// verifies instance creation, physical GPU selection, VK_QUEUE_COMPUTE_BIT queue family,
+// device creation, compute command pool, and HOST_VISIBLE | HOST_COHERENT (+ UMA) SSBO mapping.
+std::string probeVulkanImpl() {
+#if !STEADY_HAS_VULKAN_HEADER
+    return "Vulkan Compute: unavailable (no vulkan.h in toolchain)";
+#else
+    void* lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+#if !defined(__ANDROID__)
+    if (lib == nullptr) lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+#endif
+    if (lib == nullptr) return "Vulkan Compute: unavailable (libvulkan.so not found)";
+
+    VkInstance instance = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkCommandPool cmdPool = VK_NULL_HANDLE;
+
+    PFN_vkDestroyInstance pDestroyInstance = nullptr;
+    PFN_vkDestroyDevice pDestroyDevice = nullptr;
+    PFN_vkDestroyBuffer pDestroyBuffer = nullptr;
+    PFN_vkFreeMemory pFreeMemory = nullptr;
+    PFN_vkDestroyCommandPool pDestroyCommandPool = nullptr;
+
+    struct Cleanup {
+        void*& lib;
+        VkInstance& inst;
+        VkDevice& dev;
+        VkBuffer& buf;
+        VkDeviceMemory& mem;
+        VkCommandPool& pool;
+        PFN_vkDestroyCommandPool& dPool;
+        PFN_vkDestroyBuffer& dBuf;
+        PFN_vkFreeMemory& dMem;
+        PFN_vkDestroyDevice& dDev;
+        PFN_vkDestroyInstance& dInst;
+        ~Cleanup() {
+            if (dev != VK_NULL_HANDLE) {
+                if (pool != VK_NULL_HANDLE && dPool != nullptr) dPool(dev, pool, nullptr);
+                if (buf != VK_NULL_HANDLE && dBuf != nullptr) dBuf(dev, buf, nullptr);
+                if (mem != VK_NULL_HANDLE && dMem != nullptr) dMem(dev, mem, nullptr);
+                if (dDev != nullptr) dDev(dev, nullptr);
+            }
+            if (inst != VK_NULL_HANDLE && dInst != nullptr) dInst(inst, nullptr);
+            if (lib != nullptr) dlclose(lib);
+        }
+    } guard{lib, instance, device, buf, mem, cmdPool,
+            pDestroyCommandPool, pDestroyBuffer, pFreeMemory, pDestroyDevice, pDestroyInstance};
+
+    auto pGetInstProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vkGetInstanceProcAddr"));
+    if (pGetInstProc == nullptr) return "Vulkan Compute: unavailable (no vkGetInstanceProcAddr)";
+
+    auto pCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(pGetInstProc(nullptr, "vkCreateInstance"));
+    if (pCreateInstance == nullptr) return "Vulkan Compute: unavailable (no vkCreateInstance)";
+
+    uint32_t loaderVer = VK_API_VERSION_1_0;
+    auto pEnumVer = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(pGetInstProc(nullptr, "vkEnumerateInstanceVersion"));
+    if (pEnumVer != nullptr) {
+        uint32_t v = 0;
+        if (pEnumVer(&v) == VK_SUCCESS && v != 0) loaderVer = v;
+    }
+
+    VkApplicationInfo appInfo{};
+    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    appInfo.pApplicationName = "Steady";
+    appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
+    appInfo.pEngineName = "SteadyProbe";
+    appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
+    appInfo.apiVersion = VK_API_VERSION_1_0;
+
+    VkInstanceCreateInfo instInfo{};
+    instInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    instInfo.pApplicationInfo = &appInfo;
+
+    VkResult vr = pCreateInstance(&instInfo, nullptr, &instance);
+    if (vr != VK_SUCCESS || instance == VK_NULL_HANDLE) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "Vulkan Compute: unavailable (vkCreateInstance=%d)", static_cast<int>(vr));
+        return msg;
+    }
+
+    pDestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(pGetInstProc(instance, "vkDestroyInstance"));
+    auto pEnumPhys = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(pGetInstProc(instance, "vkEnumeratePhysicalDevices"));
+    auto pGetProps = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(pGetInstProc(instance, "vkGetPhysicalDeviceProperties"));
+    auto pGetQueueProps = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(pGetInstProc(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+    auto pGetMemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(pGetInstProc(instance, "vkGetPhysicalDeviceMemoryProperties"));
+    auto pCreateDevice = reinterpret_cast<PFN_vkCreateDevice>(pGetInstProc(instance, "vkCreateDevice"));
+    auto pGetDevProc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(pGetInstProc(instance, "vkGetDeviceProcAddr"));
+    if (!pEnumPhys || !pGetProps || !pGetQueueProps || !pGetMemProps || !pCreateDevice || !pGetDevProc) {
+        return "Vulkan Compute: unavailable (missing instance entry points)";
+    }
+
+    uint32_t physCount = 0;
+    vr = pEnumPhys(instance, &physCount, nullptr);
+    if (vr != VK_SUCCESS || physCount == 0) {
+        return "Vulkan Compute: unavailable (0 physical devices)";
+    }
+    std::vector<VkPhysicalDevice> physList(physCount);
+    if (pEnumPhys(instance, &physCount, physList.data()) != VK_SUCCESS || physCount == 0) {
+        return "Vulkan Compute: unavailable (enumerate devices failed)";
+    }
+
+    // Prefer hardware integrated/discrete GPU over software/CPU Vulkan implementations.
+    VkPhysicalDevice phys = physList[0];
+    VkPhysicalDeviceProperties props{};
+    pGetProps(phys, &props);
+    auto rankType = [](VkPhysicalDeviceType t) -> int {
+        switch (t) {
+            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 3;
+            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   return 3;
+            case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    return 2;
+            case VK_PHYSICAL_DEVICE_TYPE_CPU:            return 1;
+            default:                                     return 0;
+        }
+    };
+    int bestRank = rankType(props.deviceType);
+    for (uint32_t i = 1; i < physCount; ++i) {
+        VkPhysicalDeviceProperties p{};
+        pGetProps(physList[i], &p);
+        const int r = rankType(p.deviceType);
+        if (r > bestRank) {
+            bestRank = r;
+            phys = physList[i];
+            props = p;
+        }
+    }
+
+    uint32_t qCount = 0;
+    pGetQueueProps(phys, &qCount, nullptr);
+    if (qCount == 0) return "Vulkan Compute: unavailable (0 queue families)";
+    std::vector<VkQueueFamilyProperties> qProps(qCount);
+    pGetQueueProps(phys, &qCount, qProps.data());
+
+    int computeQ = -1;
+    bool dedicatedCompute = false;
+    uint32_t computeQCnt = 0;
+    for (uint32_t i = 0; i < qCount; ++i) {
+        if (qProps[i].queueCount == 0) continue;
+        const bool hasCompute = (qProps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
+        if (!hasCompute) continue;
+        const bool isDedicated = (qProps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0;
+        if (computeQ < 0 || (isDedicated && !dedicatedCompute)) {
+            computeQ = static_cast<int>(i);
+            dedicatedCompute = isDedicated;
+            computeQCnt = qProps[i].queueCount;
+        }
+    }
+    if (computeQ < 0) {
+        char msg[384];
+        std::snprintf(msg, sizeof(msg), "Vulkan Compute: unsupported (%.96s, no VK_QUEUE_COMPUTE_BIT)", props.deviceName);
+        return msg;
+    }
+
+    // Create a real logical VkDevice with the compute queue family and verify SSBO + command pool.
+    float qPrio = 1.0f;
+    VkDeviceQueueCreateInfo qInfo{};
+    qInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qInfo.queueFamilyIndex = static_cast<uint32_t>(computeQ);
+    qInfo.queueCount = 1;
+    qInfo.pQueuePriorities = &qPrio;
+
+    VkDeviceCreateInfo devInfo{};
+    devInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    devInfo.queueCreateInfoCount = 1;
+    devInfo.pQueueCreateInfos = &qInfo;
+
+    vr = pCreateDevice(phys, &devInfo, nullptr, &device);
+    if (vr != VK_SUCCESS || device == VK_NULL_HANDLE) {
+        char msg[384];
+        std::snprintf(msg, sizeof(msg), "Vulkan Compute: dev err=%d (%.96s)", static_cast<int>(vr), props.deviceName);
+        return msg;
+    }
+
+    pDestroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(pGetDevProc(device, "vkDestroyDevice"));
+    auto pGetQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(pGetDevProc(device, "vkGetDeviceQueue"));
+    auto pCreateBuffer = reinterpret_cast<PFN_vkCreateBuffer>(pGetDevProc(device, "vkCreateBuffer"));
+    pDestroyBuffer = reinterpret_cast<PFN_vkDestroyBuffer>(pGetDevProc(device, "vkDestroyBuffer"));
+    auto pGetBufMemReq = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(pGetDevProc(device, "vkGetBufferMemoryRequirements"));
+    auto pAllocMem = reinterpret_cast<PFN_vkAllocateMemory>(pGetDevProc(device, "vkAllocateMemory"));
+    pFreeMemory = reinterpret_cast<PFN_vkFreeMemory>(pGetDevProc(device, "vkFreeMemory"));
+    auto pBindBufMem = reinterpret_cast<PFN_vkBindBufferMemory>(pGetDevProc(device, "vkBindBufferMemory"));
+    auto pMapMem = reinterpret_cast<PFN_vkMapMemory>(pGetDevProc(device, "vkMapMemory"));
+    auto pUnmapMem = reinterpret_cast<PFN_vkUnmapMemory>(pGetDevProc(device, "vkUnmapMemory"));
+    auto pCreateCmdPool = reinterpret_cast<PFN_vkCreateCommandPool>(pGetDevProc(device, "vkCreateCommandPool"));
+    pDestroyCommandPool = reinterpret_cast<PFN_vkDestroyCommandPool>(pGetDevProc(device, "vkDestroyCommandPool"));
+
+    if (!pGetQueue || !pCreateBuffer || !pDestroyBuffer || !pGetBufMemReq || !pAllocMem ||
+        !pFreeMemory || !pBindBufMem || !pMapMem || !pUnmapMem || !pCreateCmdPool || !pDestroyCommandPool) {
+        return "Vulkan Compute: unavailable (missing device entry points)";
+    }
+
+    VkQueue queue = VK_NULL_HANDLE;
+    pGetQueue(device, static_cast<uint32_t>(computeQ), 0, &queue);
+
+    VkBufferCreateInfo bufInfo{};
+    bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufInfo.size = 4096;
+    bufInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    bool ssboOk = false;
+    bool uma = false;
+    if (pCreateBuffer(device, &bufInfo, nullptr, &buf) == VK_SUCCESS) {
+        VkMemoryRequirements req{};
+        pGetBufMemReq(device, buf, &req);
+        VkPhysicalDeviceMemoryProperties memProps{};
+        pGetMemProps(phys, &memProps);
+
+        int bestMem = -1;
+        const VkMemoryPropertyFlags wantUma =
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const VkMemoryPropertyFlags wantHost =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+            if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+            const VkMemoryPropertyFlags f = memProps.memoryTypes[i].propertyFlags;
+            if ((f & wantUma) == wantUma) {
+                bestMem = static_cast<int>(i);
+                uma = true;
+                break;
+            }
+            if (bestMem < 0 && (f & wantHost) == wantHost) {
+                bestMem = static_cast<int>(i);
+            }
+        }
+        if (bestMem >= 0) {
+            VkMemoryAllocateInfo allocInfo{};
+            allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            allocInfo.allocationSize = req.size;
+            allocInfo.memoryTypeIndex = static_cast<uint32_t>(bestMem);
+            if (pAllocMem(device, &allocInfo, nullptr, &mem) == VK_SUCCESS &&
+                pBindBufMem(device, buf, mem, 0) == VK_SUCCESS) {
+                void* mapped = nullptr;
+                if (pMapMem(device, mem, 0, 64, 0, &mapped) == VK_SUCCESS && mapped != nullptr) {
+                    auto* u32 = reinterpret_cast<uint32_t*>(mapped);
+                    for (uint32_t k = 0; k < 16; ++k) u32[k] = k * 3u + 7u;
+                    bool match = true;
+                    for (uint32_t k = 0; k < 16; ++k) {
+                        if (u32[k] != k * 3u + 7u) match = false;
+                    }
+                    pUnmapMem(device, mem);
+                    ssboOk = match;
+                }
+            }
+        }
+    }
+
+    VkCommandPoolCreateInfo poolInfo{};
+    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    poolInfo.queueFamilyIndex = static_cast<uint32_t>(computeQ);
+    const bool poolOk = (pCreateCmdPool(device, &poolInfo, nullptr, &cmdPool) == VK_SUCCESS);
+
+    const uint32_t apiVer = std::min(loaderVer, props.apiVersion);
+    const uint32_t vMaj = VK_VERSION_MAJOR(apiVer);
+    const uint32_t vMin = VK_VERSION_MINOR(apiVer);
+    const uint32_t vPat = VK_VERSION_PATCH(apiVer);
+    const uint32_t shmKb = props.limits.maxComputeSharedMemorySize / 1024u;
+    const uint32_t wg = props.limits.maxComputeWorkGroupInvocations;
+    const char* qKind = dedicatedCompute ? "ded" : "gfx";
+
+    char outBuf[512];
+    std::snprintf(
+        outBuf,
+        sizeof(outBuf),
+        "Vulkan Compute: %s (%.96s, vk=%u.%u.%u, q=%d[%s,%u], wg=%u, shm=%uKB, uma=%s)",
+        (queue != VK_NULL_HANDLE && ssboOk && poolOk) ? "OK" : "PARTIAL",
+        props.deviceName,
+        vMaj, vMin, vPat,
+        computeQ, qKind, computeQCnt,
+        wg, shmKb,
+        uma ? "yes" : "no"
+    );
+    return outBuf;
+#endif
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_app_steady_NativeCore_nativeProbeVulkan(JNIEnv* env, jobject /* thiz */) {
+    const std::string report = probeVulkanImpl();
+    return env->NewStringUTF(report.c_str());
 }
