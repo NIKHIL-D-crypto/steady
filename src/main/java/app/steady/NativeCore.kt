@@ -50,8 +50,9 @@ object NativeCore {
         frames: Array<IntArray>, count: Int, weights: FloatArray, out: IntArray
     )
     private external fun nativeSuperResStrip(
-        frames: Array<IntArray>, frameW: FloatArray,
-        w: Int, ph: Int, yOffset: Int, outRows: Int, weights: FloatArray, out: IntArray
+        frames: Array<IntArray>, s0: IntArray, s1: IntArray, frameW: FloatArray,
+        w: Int, h: Int, py0: Int, py1: Int, y0: Int, y1: Int,
+        gridCols: Int, gridRows: Int, dxGrids: FloatArray, dyGrids: FloatArray, out: IntArray
     )
     private external fun nativeProbeDng(path: String): String
     private external fun nativeStackRawFiles(
@@ -157,14 +158,21 @@ object NativeCore {
         }.getOrNull()
     }
 
+    // Unwarped raw-strip 2x MFSR + IBP telephoto reconstruction.
     fun superResStrip(
-        frames: Array<IntArray>, frameW: FloatArray,
-        w: Int, ph: Int, yOffset: Int, outRows: Int, weights: FloatArray
+        frames: Array<IntArray>, s0: IntArray, s1: IntArray, frameW: FloatArray,
+        w: Int, h: Int, py0: Int, py1: Int, y0: Int, y1: Int,
+        gridCols: Int, gridRows: Int, dxGrids: FloatArray, dyGrids: FloatArray
     ): IntArray? {
-        if (!available || frames.isEmpty() || w <= 0 || ph <= 0 || outRows <= 0 || weights.size < 256) return null
-        val out = IntArray(w * outRows)
+        val m = frames.size
+        val gridN = gridCols * gridRows
+        if (!available || m <= 0 || w <= 0 || h <= 0 || py1 <= py0 || y1 <= y0 || gridN <= 0) return null
+        if (s0.size < m || s1.size < m || frameW.size < m || dxGrids.size < m * gridN || dyGrids.size < m * gridN) {
+            return null
+        }
+        val out = IntArray(w * (y1 - y0))
         return runCatching {
-            nativeSuperResStrip(frames, frameW, w, ph, yOffset, outRows, weights, out)
+            nativeSuperResStrip(frames, s0, s1, frameW, w, h, py0, py1, y0, y1, gridCols, gridRows, dxGrids, dyGrids, out)
             out
         }.getOrNull()
     }

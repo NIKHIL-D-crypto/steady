@@ -338,6 +338,7 @@ void alignTilesImpl(
 
     float mDx[kTiles];
     float mDy[kTiles];
+    double tileConf[kTiles]{};
     bool measured[kTiles]{};
     int measuredCount = 0;
 
@@ -365,7 +366,8 @@ void alignTilesImpl(
             const int y1 = std::min(r2.h - pad2 - 1, (ty + 1) * th2 - pad2);
             if (x1 <= x0 || y1 <= y0) continue;
 
-            int64_t grad = 0;
+            int64_t gradX = 0;
+            int64_t gradY = 0;
             int64_t gCnt = 0;
             for (int yy = y0; yy < y1; yy += stepL2) {
                 const uint8_t* row = r2.g.data() + static_cast<size_t>(yy) * r2.w;
@@ -373,12 +375,20 @@ void alignTilesImpl(
                 for (int xx = x0; xx < x1; xx += stepL2) {
                     const uint8_t v = row[xx];
                     if (diffExposure && (v < 6 || v > 249)) continue;
-                    grad += std::abs(static_cast<int>(row[xx + 1]) - static_cast<int>(v)) +
-                            std::abs(static_cast<int>(rowN[xx]) - static_cast<int>(v));
+                    gradX += std::abs(static_cast<int>(row[xx + 1]) - static_cast<int>(v));
+                    gradY += std::abs(static_cast<int>(rowN[xx]) - static_cast<int>(v));
                     gCnt++;
                 }
             }
-            if (gCnt < 24 || static_cast<double>(grad) / static_cast<double>(gCnt) < 3.0) continue;
+            if (gCnt < 24) continue;
+            const double meanGx = static_cast<double>(gradX) / static_cast<double>(gCnt);
+            const double meanGy = static_cast<double>(gradY) / static_cast<double>(gCnt);
+            if (meanGx + meanGy < 3.0) continue;
+            // Weight affine fit by 2D isotropy min(gx, gy) so 1D stripes (aperture problem) never pull the fit.
+            const double minG = std::min(meanGx, meanGy);
+            const double maxG = std::max(meanGx, meanGy) + 0.5;
+            const double iso = minG / maxG;
+            tileConf[t] = std::max(0.15, std::min(1.0, (minG / 4.0) * (0.35 + 0.65 * iso)));
 
             // Level 2 (1/4 res): step-2 coarse then +/-1 refinement around global shift.
             double best2 = tileCost(r2.g.data(), i2.g.data(), r2.w, r2.h, tx, ty, b2x, b2y, stepL2, false);
@@ -449,12 +459,12 @@ void alignTilesImpl(
             double subX = 0.0;
             if (cL < 1e299 && cR < 1e299) {
                 const double denX = cL - 2.0 * cC + cR;
-                if (denX > 1e-6) subX = clampFloat(static_cast<float>(0.5 * (cL - cR) / denX), -0.5f, 0.5f);
+                if (denX > 1e-6) subX = clampFloat(static_cast<float>(0.5 * (cL - cR) / (denX + 1.0)), -0.5f, 0.5f);
             }
             double subY = 0.0;
             if (cU < 1e299 && cD < 1e299) {
                 const double denY = cU - 2.0 * cC + cD;
-                if (denY > 1e-6) subY = clampFloat(static_cast<float>(0.5 * (cU - cD) / denY), -0.5f, 0.5f);
+                if (denY > 1e-6) subY = clampFloat(static_cast<float>(0.5 * (cU - cD) / (denY + 1.0)), -0.5f, 0.5f);
             }
 
             // Require clear cost drop before moving >1 px off global shift so weak-contrast tiles stay anchored.
@@ -475,14 +485,15 @@ void alignTilesImpl(
         }
     }
 
-    // 2-pass IRLS 2D affine regularization: fills flat corner tiles cleanly and rejects moving-object spikes.
+    // 3-pass IRLS 2D affine regularization: fills flat corner tiles cleanly and rejects moving-object
+    // or repeating-texture alias jumps (> 2.5 px off the rigid affine motion plane).
     bool hasAffine = false;
     double cxFit[3] = {static_cast<double>(gx), 0.0, 0.0};
     double cyFit[3] = {static_cast<double>(gy), 0.0, 0.0};
     if (measuredCount >= 4) {
         double wt[kTiles];
-        for (int t = 0; t < kTiles; ++t) wt[t] = measured[t] ? 1.0 : 0.0;
-        for (int iter = 0; iter < 2; ++iter) {
+        for (int t = 0; t < kTiles; ++t) wt[t] = measured[t] ? tileConf[t] : 0.0;
+        for (int iter = 0; iter < 3; ++iter) {
             double ata[3][3] = {};
             double bx[3] = {};
             double by[3] = {};
@@ -503,7 +514,7 @@ void alignTilesImpl(
                 break;
             }
             hasAffine = true;
-            if (iter == 0) {
+            if (iter < 2) {
                 for (int ty = 0; ty < rows; ++ty) {
                     for (int tx = 0; tx < cols; ++tx) {
                         const int t = ty * cols + tx;
@@ -513,7 +524,7 @@ void alignTilesImpl(
                         const double px = cxFit[0] + cxFit[1] * u + cxFit[2] * v;
                         const double py = cyFit[0] + cyFit[1] * u + cyFit[2] * v;
                         const double r2d = (mDx[t] - px) * (mDx[t] - px) + (mDy[t] - py) * (mDy[t] - py);
-                        wt[t] = 1.0 / (1.0 + r2d * 0.0625);
+                        wt[t] = tileConf[t] / (1.0 + r2d * 0.35);
                     }
                 }
             }
@@ -540,12 +551,12 @@ void alignTilesImpl(
                     fy = py;
                 } else {
                     const float dist = std::hypot(fx - px, fy - py);
-                    if (dist > 5.0f) {
+                    if (dist > 2.5f) {
                         fx = px;
                         fy = py;
                     } else {
-                        fx = 0.80f * fx + 0.20f * px;
-                        fy = 0.80f * fy + 0.20f * py;
+                        fx = 0.70f * fx + 0.30f * px;
+                        fy = 0.70f * fy + 0.30f * py;
                     }
                 }
                 outDx[t] = clampFloat(fx, minDx, maxDx);
