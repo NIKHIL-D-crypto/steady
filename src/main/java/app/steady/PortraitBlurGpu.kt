@@ -9,11 +9,17 @@ import android.opengl.GLES20
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.max
+import kotlin.math.min
 
-// Headless OpenGL ES 2.0 masked Vogel-disc bokeh shader for PORTRAIT mode.
-// Packs RGB + (1 - mask) into a single GL_RGBA texture with GL_NEAREST sampling so foreground
-// subject colours never bleed into the blurred background, then runs 48 golden-angle taps in
-// squared linear-ish light. Returns Result(null, reason) on any EGL/GL error for safe CPU fallback.
+// Headless OpenGL ES 2.0 3-pass optical bokeh renderer for PORTRAIT mode:
+//  - Dilates the foreground exclusion by 2 px before uploading bgW = (1 - fg)^2 in alpha so bright
+//    subject fringes never bleed a glowing halo into the blurred background.
+//  - Pass 1: 64-tap soft-aperture Vogel disc in squared linear-ish light with per-pixel Interleaved
+//    Gradient Noise rotation (breaks up dotted/stippled specular constellations) and background
+//    extrapolation under the subject boundary.
+//  - Pass 2H & 2V: 9-tap separable masked Gaussian polish (sigma = 0.14 * radius) that smoothly
+//    fills inter-tap gaps into continuous optical bokeh while ignoring unpopulated subject interiors.
+// Returns Result(null, reason) on any EGL/GL error for safe CPU fallback.
 internal object PortraitBlurGpu {
     data class Result(val pixels: IntArray?, val note: String)
 
@@ -27,7 +33,7 @@ void main() {
 }
 """
 
-    private const val FRAGMENT_SHADER = """
+    private const val BOKEH_FRAGMENT_SHADER = """
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
 #else
@@ -38,37 +44,74 @@ uniform vec2 uScale;
 varying vec2 vUv;
 
 void main() {
-    vec4 center = texture2D(uTex, vUv);
-    // Solid foreground interior is covered by the full-res subject during compositing.
-    if (center.a <= 0.01) {
-        gl_FragColor = vec4(center.rgb, 1.0);
-        return;
-    }
-
     const float kCosG = -0.73736888;
     const float kSinG =  0.67549032;
-    const float kInvTaps = 1.0 / 48.0;
+    const float kInvTaps = 1.0 / 64.0;
 
-    vec2 dir = vec2(1.0, 0.0);
+    // Interleaved Gradient Noise per-pixel rotation eliminates dotted specular constellations.
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float ang = ign * 6.2831853;
+    vec2 dir = vec2(cos(ang), sin(ang));
+
     vec3 sumRgb = vec3(0.0);
     float sumW = 0.0;
 
-    for (int k = 0; k < 48; k++) {
-        float rk = sqrt((float(k) + 0.5) * kInvTaps);
+    for (int k = 0; k < 64; k++) {
+        float u = (float(k) + 0.5) * kInvTaps;
+        float rk = sqrt(u);
+        // Gentle optical aperture taper avoids harsh double-edge Nisen bokeh on busy foliage.
+        float apW = 1.0 - 0.18 * u;
         vec2 uv = clamp(vUv + dir * (rk * uScale), vec2(0.0), vec2(1.0));
         vec4 s = texture2D(uTex, uv);
-        float wt = s.a;
+        float wt = s.a * apW;
         sumRgb += (s.rgb * s.rgb) * wt;
         sumW += wt;
 
         dir = vec2(dir.x * kCosG - dir.y * kSinG, dir.x * kSinG + dir.y * kCosG);
-        if (k == 23) {
+        if (k == 31) {
             dir = normalize(dir);
         }
     }
 
-    vec3 outRgb = (sumW > 0.001) ? sqrt(clamp(sumRgb / sumW, 0.0, 1.0)) : center.rgb;
-    gl_FragColor = vec4(outRgb, 1.0);
+    if (sumW > 0.001) {
+        vec3 outRgb = sqrt(clamp(sumRgb / sumW, 0.0, 1.0));
+        gl_FragColor = vec4(outRgb, 1.0);
+    } else {
+        // Deep interior of subject (> radius inside): mark alpha=0 so polish passes never pull it out.
+        gl_FragColor = vec4(texture2D(uTex, vUv).rgb, 0.0);
+    }
+}
+"""
+
+    private const val POLISH_FRAGMENT_SHADER = """
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D uTex;
+uniform vec2 uStep;
+uniform float uInvTwoSigma2;
+varying vec2 vUv;
+
+void main() {
+    vec4 center = texture2D(uTex, vUv);
+    vec3 acc = vec3(0.0);
+    float ws = 0.0;
+    for (int k = -4; k <= 4; k++) {
+        float fk = float(k);
+        float g = exp(-(fk * fk) * uInvTwoSigma2);
+        vec2 uv = clamp(vUv + uStep * fk, vec2(0.0), vec2(1.0));
+        vec4 s = texture2D(uTex, uv);
+        float w = g * s.a;
+        acc += s.rgb * w;
+        ws += w;
+    }
+    if (ws > 0.001) {
+        gl_FragColor = vec4(acc / ws, 1.0);
+    } else {
+        gl_FragColor = vec4(center.rgb, 0.0);
+    }
 }
 """
 
@@ -79,6 +122,42 @@ void main() {
         -1f,  1f, 0f, 1f,
          1f,  1f, 1f, 1f,
     )
+
+    // Separable radius-2 max dilation of foreground mask -> squared background weight so subject
+    // fringes never contaminate the blurred background layer.
+    internal fun buildHaloFreeBgWeight(mask: FloatArray, w: Int, h: Int): FloatArray {
+        val n = w * h
+        val tmp = FloatArray(n)
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                var m = mask[row + x]
+                val x0 = max(0, x - 2)
+                val x1 = min(w - 1, x + 2)
+                for (nx in x0..x1) {
+                    val v = mask[row + nx]
+                    if (v > m) m = v
+                }
+                tmp[row + x] = m
+            }
+        }
+        val bgW = FloatArray(n)
+        for (y in 0 until h) {
+            val y0 = max(0, y - 2)
+            val y1 = min(h - 1, y + 2)
+            val row = y * w
+            for (x in 0 until w) {
+                var m = tmp[row + x]
+                for (ny in y0..y1) {
+                    val v = tmp[ny * w + x]
+                    if (v > m) m = v
+                }
+                val inv = (1f - m * 1.25f).coerceIn(0f, 1f)
+                bgW[row + x] = inv * inv
+            }
+        }
+        return bgW
+    }
 
     fun maskedDiscBokeh(
         px: IntArray,
@@ -96,11 +175,12 @@ void main() {
         var context: EGLContext = EGL14.EGL_NO_CONTEXT
         var pbuffer: EGLSurface = EGL14.EGL_NO_SURFACE
         var vShader = 0
-        var fShader = 0
-        var program = 0
-        var srcTex = 0
-        var dstTex = 0
-        var fbo = 0
+        var bokehShader = 0
+        var polishShader = 0
+        var bokehProg = 0
+        var polishProg = 0
+        val texIds = IntArray(3) // 0=srcTex, 1=texA, 2=texB
+        val fboIds = IntArray(2) // 0=fboA(texA), 1=fboB(texB)
 
         try {
             display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -144,101 +224,90 @@ void main() {
 
             vShader = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
             if (vShader == 0) return Result(null, "vertex shader failed")
-            fShader = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
-            if (fShader == 0) return Result(null, "fragment shader failed")
+            bokehShader = compileShader(GLES20.GL_FRAGMENT_SHADER, BOKEH_FRAGMENT_SHADER)
+            if (bokehShader == 0) return Result(null, "bokeh shader failed")
+            polishShader = compileShader(GLES20.GL_FRAGMENT_SHADER, POLISH_FRAGMENT_SHADER)
+            if (polishShader == 0) return Result(null, "polish shader failed")
 
-            program = GLES20.glCreateProgram()
-            GLES20.glAttachShader(program, vShader)
-            GLES20.glAttachShader(program, fShader)
-            GLES20.glLinkProgram(program)
-            val linkStatus = IntArray(1)
-            GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
-            if (linkStatus[0] == 0) {
-                val log = GLES20.glGetProgramInfoLog(program).trim().take(60)
-                return Result(null, "link err: $log")
-            }
+            bokehProg = linkProgram(vShader, bokehShader)
+            if (bokehProg == 0) return Result(null, "bokeh link failed")
+            polishProg = linkProgram(vShader, polishShader)
+            if (polishProg == 0) return Result(null, "polish link failed")
 
-            // Pack ARGB + (1 - mask) into little-endian RGBA bytes reusing the output IntArray as staging.
+            // Pack ARGB + halo-free eroded background weight into little-endian RGBA bytes.
+            val bgW = buildHaloFreeBgWeight(mask, w, h)
             val out = IntArray(n)
             for (i in 0 until n) {
                 val c = px[i]
-                val bgW = ((1f - mask[i]).coerceIn(0f, 1f) * 255f + 0.5f).toInt()
-                out[i] = (bgW shl 24) or ((c and 255) shl 16) or (c and 0xFF00) or ((c ushr 16) and 255)
+                val bwU8 = (bgW[i] * 255f + 0.5f).toInt().coerceIn(0, 255)
+                out[i] = (bwU8 shl 24) or ((c and 255) shl 16) or (c and 0xFF00) or ((c ushr 16) and 255)
             }
             val ioBuf = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.LITTLE_ENDIAN)
             ioBuf.asIntBuffer().put(out)
             ioBuf.position(0)
 
-            val texIds = IntArray(2)
-            GLES20.glGenTextures(2, texIds, 0)
-            srcTex = texIds[0]
-            dstTex = texIds[1]
-
+            GLES20.glGenTextures(3, texIds, 0)
             GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
             GLES20.glPixelStorei(GLES20.GL_PACK_ALIGNMENT, 4)
 
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexImage2D(
-                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
-                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, ioBuf,
-            )
+            initTexture(texIds[0], w, h, ioBuf)
+            initTexture(texIds[1], w, h, null)
+            initTexture(texIds[2], w, h, null)
 
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, dstTex)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexImage2D(
-                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
-                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null,
-            )
-
-            val fboIds = IntArray(1)
-            GLES20.glGenFramebuffers(1, fboIds, 0)
-            fbo = fboIds[0]
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
-            GLES20.glFramebufferTexture2D(
-                GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
-                GLES20.GL_TEXTURE_2D, dstTex, 0,
-            )
-            val fbStatus = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
-            if (fbStatus != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-                return Result(null, "fbo=0x${fbStatus.toString(16)}")
+            GLES20.glGenFramebuffers(2, fboIds, 0)
+            for (idx in 0 until 2) {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[idx])
+                GLES20.glFramebufferTexture2D(
+                    GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                    GLES20.GL_TEXTURE_2D, texIds[idx + 1], 0,
+                )
+                val fbStatus = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+                if (fbStatus != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                    return Result(null, "fbo$idx=0x${fbStatus.toString(16)}")
+                }
             }
 
             GLES20.glViewport(0, 0, w, h)
             GLES20.glDisable(GLES20.GL_BLEND)
             GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-            GLES20.glUseProgram(program)
 
             val quadBuf = ByteBuffer.allocateDirect(QUAD_VERTS.size * 4)
                 .order(ByteOrder.nativeOrder())
                 .asFloatBuffer()
             quadBuf.put(QUAD_VERTS)
 
-            val posLoc = GLES20.glGetAttribLocation(program, "aPos")
-            val uvLoc = GLES20.glGetAttribLocation(program, "aUv")
-            val texLoc = GLES20.glGetUniformLocation(program, "uTex")
-            val scaleLoc = GLES20.glGetUniformLocation(program, "uScale")
-
-            quadBuf.position(0)
-            GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuf)
-            GLES20.glEnableVertexAttribArray(posLoc)
-            quadBuf.position(2)
-            GLES20.glVertexAttribPointer(uvLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuf)
-            GLES20.glEnableVertexAttribArray(uvLoc)
-
+            // Pass 1: srcTex -> fboA (texA) via 64-tap IGN-rotated soft-aperture bokeh.
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[0])
+            GLES20.glUseProgram(bokehProg)
+            bindQuad(bokehProg, quadBuf)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
-            GLES20.glUniform1i(texLoc, 0)
-            GLES20.glUniform2f(scaleLoc, radius / w.toFloat(), radius / h.toFloat())
-
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[0])
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(bokehProg, "uTex"), 0)
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(bokehProg, "uScale"), radius / w.toFloat(), radius / h.toFloat())
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
+            // Pass 2H (texA -> fboB/texB) + Pass 2V (texB -> fboA/texA): 9-tap separable masked Gaussian polish.
+            val sigma = (radius * 0.14f).coerceIn(0.8f, 2.2f)
+            val invTwoSigma2 = 0.5f / (sigma * sigma)
+            GLES20.glUseProgram(polishProg)
+            bindQuad(polishProg, quadBuf)
+            val pTexLoc = GLES20.glGetUniformLocation(polishProg, "uTex")
+            val pStepLoc = GLES20.glGetUniformLocation(polishProg, "uStep")
+            val pSigLoc = GLES20.glGetUniformLocation(polishProg, "uInvTwoSigma2")
+            GLES20.glUniform1i(pTexLoc, 0)
+            GLES20.glUniform1f(pSigLoc, invTwoSigma2)
+
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[1])
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[1])
+            GLES20.glUniform2f(pStepLoc, 1f / w.toFloat(), 0f)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[0])
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[2])
+            GLES20.glUniform2f(pStepLoc, 0f, 1f / h.toFloat())
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+            // Read back final creamy optical bokeh from fboA (texA).
             ioBuf.clear()
             GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, ioBuf)
             val glErr = GLES20.glGetError()
@@ -252,23 +321,47 @@ void main() {
                 val v = out[i]
                 out[i] = (255 shl 24) or ((v and 255) shl 16) or (v and 0xFF00) or ((v ushr 16) and 255)
             }
-            return Result(out, renderer)
+            return Result(out, "$renderer 64t+2p")
         } catch (t: Throwable) {
             return Result(null, t.message ?: t.javaClass.simpleName)
         } finally {
             if (display != EGL14.EGL_NO_DISPLAY) {
-                if (fbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
-                if (srcTex != 0) GLES20.glDeleteTextures(1, intArrayOf(srcTex), 0)
-                if (dstTex != 0) GLES20.glDeleteTextures(1, intArrayOf(dstTex), 0)
-                if (program != 0) GLES20.glDeleteProgram(program)
+                if (fboIds[0] != 0 || fboIds[1] != 0) GLES20.glDeleteFramebuffers(2, fboIds, 0)
+                if (texIds[0] != 0 || texIds[1] != 0 || texIds[2] != 0) GLES20.glDeleteTextures(3, texIds, 0)
+                if (polishProg != 0) GLES20.glDeleteProgram(polishProg)
+                if (bokehProg != 0) GLES20.glDeleteProgram(bokehProg)
+                if (polishShader != 0) GLES20.glDeleteShader(polishShader)
+                if (bokehShader != 0) GLES20.glDeleteShader(bokehShader)
                 if (vShader != 0) GLES20.glDeleteShader(vShader)
-                if (fShader != 0) GLES20.glDeleteShader(fShader)
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                 if (pbuffer != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, pbuffer)
                 if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
                 EGL14.eglTerminate(display)
             }
         }
+    }
+
+    private fun initTexture(id: Int, w: Int, h: Int, data: ByteBuffer?) {
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, id)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
+            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, data,
+        )
+    }
+
+    private fun bindQuad(program: Int, quadBuf: java.nio.FloatBuffer) {
+        val posLoc = GLES20.glGetAttribLocation(program, "aPos")
+        val uvLoc = GLES20.glGetAttribLocation(program, "aUv")
+        quadBuf.position(0)
+        GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuf)
+        GLES20.glEnableVertexAttribArray(posLoc)
+        quadBuf.position(2)
+        GLES20.glVertexAttribPointer(uvLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuf)
+        GLES20.glEnableVertexAttribArray(uvLoc)
     }
 
     private fun compileShader(type: Int, src: String): Int {
@@ -283,5 +376,20 @@ void main() {
             return 0
         }
         return id
+    }
+
+    private fun linkProgram(vShader: Int, fShader: Int): Int {
+        val program = GLES20.glCreateProgram()
+        if (program == 0) return 0
+        GLES20.glAttachShader(program, vShader)
+        GLES20.glAttachShader(program, fShader)
+        GLES20.glLinkProgram(program)
+        val ok = IntArray(1)
+        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, ok, 0)
+        if (ok[0] == 0) {
+            GLES20.glDeleteProgram(program)
+            return 0
+        }
+        return program
     }
 }

@@ -104,13 +104,15 @@ class PortraitShooter(
                 if (maxConf < 0.5f) {
                     message = "No foreground subject detected — try getting closer or better light"
                 } else {
-                    // Smoothstep feathering removes cardboard-cutout edges while keeping the subject solid.
-                    for (i in mask.indices) mask[i] = smoothstep(0.35f, 0.75f, mask[i])
-
                     val smallPx = IntArray(bw * bh)
                     work.getPixels(smallPx, 0, bw, 0, 0, bw, bh)
                     work.recycle()
                     work = null
+
+                    // Edge-aware guided filter snaps the 1024-px ML Kit mask tightly onto petals, leaves & hair,
+                    // eliminating the pasted-cutout look before blurring and compositing.
+                    val refined = refineMaskGuided(smallPx, mask, bw, bh)
+                    for (i in mask.indices) mask[i] = smoothstep(0.28f, 0.76f, refined[i])
 
                     // Radius 3..18 px at 1024-px scale (~12..72 px equivalent bokeh at 12 MP).
                     val radius = 3f + (blurPct.coerceIn(10, 100) - 10) * 15f / 90f
@@ -190,6 +192,70 @@ class PortraitShooter(
         return t * t * (3f - 2f * t)
     }
 
+    // O(N) sliding-window separable box blur for fast edge-aware guided mask refinement.
+    private fun boxBlur2d(src: FloatArray, w: Int, h: Int, r: Int, tmp: FloatArray, out: FloatArray) {
+        val inv = 1f / (2 * r + 1)
+        for (y in 0 until h) {
+            val row = y * w
+            var acc = src[row] * (r + 1)
+            for (k in 1..r) acc += src[row + min(w - 1, k)]
+            for (x in 0 until w) {
+                tmp[row + x] = acc * inv
+                acc += src[row + min(w - 1, x + r + 1)] - src[row + max(0, x - r)]
+            }
+        }
+        for (x in 0 until w) {
+            var acc = tmp[x] * (r + 1)
+            for (k in 1..r) acc += tmp[min(h - 1, k) * w + x]
+            for (y in 0 until h) {
+                out[y * w + x] = acc * inv
+                acc += tmp[min(h - 1, y + r + 1) * w + x] - tmp[max(0, y - r) * w + x]
+            }
+        }
+    }
+
+    // Fast luminance-guided filter (radius 4) snaps soft segmentation masks cleanly to real subject edges.
+    private fun refineMaskGuided(px: IntArray, rawMask: FloatArray, w: Int, h: Int): FloatArray {
+        val n = w * h
+        val guide = FloatArray(n)
+        val guideSq = FloatArray(n)
+        val guideMask = FloatArray(n)
+        val inv255 = 1f / 255f
+        for (i in 0 until n) {
+            val c = px[i]
+            val l = (0.2126f * ((c ushr 16) and 255) + 0.7152f * ((c ushr 8) and 255) + 0.0722f * (c and 255)) * inv255
+            guide[i] = l
+            guideSq[i] = l * l
+            guideMask[i] = l * rawMask[i]
+        }
+        val tmp = FloatArray(n)
+        val meanI = FloatArray(n)
+        val meanP = FloatArray(n)
+        val corrI = FloatArray(n)
+        val corrIp = FloatArray(n)
+        val r = 4
+        boxBlur2d(guide, w, h, r, tmp, meanI)
+        boxBlur2d(rawMask, w, h, r, tmp, meanP)
+        boxBlur2d(guideSq, w, h, r, tmp, corrI)
+        boxBlur2d(guideMask, w, h, r, tmp, corrIp)
+
+        // Reuse guideSq as `a` and guideMask as `b`, then box-blur into meanI / meanP.
+        val eps = 0.0015f
+        for (i in 0 until n) {
+            val varI = max(0f, corrI[i] - meanI[i] * meanI[i])
+            val covIp = corrIp[i] - meanI[i] * meanP[i]
+            val a = covIp / (varI + eps)
+            guideSq[i] = a
+            guideMask[i] = meanP[i] - a * meanI[i]
+        }
+        boxBlur2d(guideSq, w, h, r, tmp, meanI)
+        boxBlur2d(guideMask, w, h, r, tmp, meanP)
+        for (i in 0 until n) {
+            meanP[i] = (meanI[i] * guide[i] + meanP[i]).coerceIn(0f, 1f)
+        }
+        return meanP
+    }
+
     // Circular Vogel-disc bokeh in squared (linear-ish) light, weighted by (1 - mask) so foreground colours
     // never bleed a glowing halo into the blurred background.
     private fun maskedDiscBokeh(px: IntArray, mask: FloatArray, w: Int, h: Int, radius: Float): IntArray {
@@ -197,7 +263,7 @@ class PortraitShooter(
         val lr = FloatArray(n)
         val lg = FloatArray(n)
         val lb = FloatArray(n)
-        val bgW = FloatArray(n)
+        val bgW = PortraitBlurGpu.buildHaloFreeBgWeight(mask, w, h)
         for (i in 0 until n) {
             val c = px[i]
             val r = ((c shr 16) and 255) / 255f
@@ -206,7 +272,6 @@ class PortraitShooter(
             lr[i] = r * r
             lg[i] = g * g
             lb[i] = b * b
-            bgW[i] = 1f - mask[i]
         }
         // 48 golden-angle taps cover a circular disc evenly at constant O(1) cost for any blur radius.
         val taps = 48
@@ -287,48 +352,63 @@ class PortraitShooter(
             xi1[x] = min(xi[x] + 1, bw - 1)
             xt[x] = f - xi[x]
         }
-        val strip = 128
-        val rowBuf = IntArray(w * strip)
-        var y0 = 0
-        while (y0 < h) {
-            val rows = min(strip, h - y0)
-            full.getPixels(rowBuf, 0, w, 0, y0, w, rows)
-            for (dy in 0 until rows) {
-                val fy = ((y0 + dy + 0.5f) * bh / h - 0.5f).coerceIn(0f, bh - 1f)
-                val iy = floor(fy).toInt()
-                val iy1 = min(iy + 1, bh - 1)
-                val ty = fy - iy
-                val o = dy * w
-                for (x in 0 until w) {
-                    val a = xi[x]
-                    val b = xi1[x]
-                    val tx = xt[x]
-                    val w00 = (1f - tx) * (1f - ty)
-                    val w10 = tx * (1f - ty)
-                    val w01 = (1f - tx) * ty
-                    val w11 = tx * ty
-                    val p00 = iy * bw + a
-                    val p10 = iy * bw + b
-                    val p01 = iy1 * bw + a
-                    val p11 = iy1 * bw + b
-                    val m = mask[p00] * w00 + mask[p10] * w10 + mask[p01] * w01 + mask[p11] * w11
-                    if (m >= 0.995f) continue
-                    val c00 = bg[p00]; val c10 = bg[p10]; val c01 = bg[p01]; val c11 = bg[p11]
-                    val br = ((c00 shr 16) and 255) * w00 + ((c10 shr 16) and 255) * w10 +
-                        ((c01 shr 16) and 255) * w01 + ((c11 shr 16) and 255) * w11
-                    val bgr = ((c00 shr 8) and 255) * w00 + ((c10 shr 8) and 255) * w10 +
-                        ((c01 shr 8) and 255) * w01 + ((c11 shr 8) and 255) * w11
-                    val bb = (c00 and 255) * w00 + (c10 and 255) * w10 +
-                        (c01 and 255) * w01 + (c11 and 255) * w11
-                    val fg = rowBuf[o + x]
-                    val r = (br + (((fg shr 16) and 255) - br) * m + 0.5f).toInt().coerceIn(0, 255)
-                    val g = (bgr + (((fg shr 8) and 255) - bgr) * m + 0.5f).toInt().coerceIn(0, 255)
-                    val bl = (bb + ((fg and 255) - bb) * m + 0.5f).toInt().coerceIn(0, 255)
-                    rowBuf[o + x] = (255 shl 24) or (r shl 16) or (g shl 8) or bl
-                }
+        val threads = max(2, min(4, Runtime.getRuntime().availableProcessors()))
+        val pool = Executors.newFixedThreadPool(threads)
+        try {
+            val strip = 128
+            val jobs = ArrayList<Callable<Unit>>()
+            var y0 = 0
+            while (y0 < h) {
+                val sy0 = y0
+                val rows = min(strip, h - sy0)
+                jobs.add(Callable {
+                    val rowBuf = IntArray(w * rows)
+                    synchronized(full) { full.getPixels(rowBuf, 0, w, 0, sy0, w, rows) }
+                    for (dy in 0 until rows) {
+                        val fy = ((sy0 + dy + 0.5f) * bh / h - 0.5f).coerceIn(0f, bh - 1f)
+                        val iy = floor(fy).toInt()
+                        val iy1 = min(iy + 1, bh - 1)
+                        val ty = fy - iy
+                        val omtY = 1f - ty
+                        val o = dy * w
+                        val r0 = iy * bw
+                        val r1 = iy1 * bw
+                        for (x in 0 until w) {
+                            val a = xi[x]
+                            val b = xi1[x]
+                            val tx = xt[x]
+                            val omtX = 1f - tx
+                            val w00 = omtX * omtY
+                            val w10 = tx * omtY
+                            val w01 = omtX * ty
+                            val w11 = tx * ty
+                            val p00 = r0 + a
+                            val p10 = r0 + b
+                            val p01 = r1 + a
+                            val p11 = r1 + b
+                            val m = mask[p00] * w00 + mask[p10] * w10 + mask[p01] * w01 + mask[p11] * w11
+                            if (m >= 0.995f) continue
+                            val c00 = bg[p00]; val c10 = bg[p10]; val c01 = bg[p01]; val c11 = bg[p11]
+                            val br = ((c00 ushr 16) and 255) * w00 + ((c10 ushr 16) and 255) * w10 +
+                                ((c01 ushr 16) and 255) * w01 + ((c11 ushr 16) and 255) * w11
+                            val bgr = ((c00 ushr 8) and 255) * w00 + ((c10 ushr 8) and 255) * w10 +
+                                ((c01 ushr 8) and 255) * w01 + ((c11 ushr 8) and 255) * w11
+                            val bb = (c00 and 255) * w00 + (c10 and 255) * w10 +
+                                (c01 and 255) * w01 + (c11 and 255) * w11
+                            val fg = rowBuf[o + x]
+                            val r = (br + (((fg ushr 16) and 255) - br) * m + 0.5f).toInt().coerceIn(0, 255)
+                            val g = (bgr + (((fg ushr 8) and 255) - bgr) * m + 0.5f).toInt().coerceIn(0, 255)
+                            val bl = (bb + ((fg and 255) - bb) * m + 0.5f).toInt().coerceIn(0, 255)
+                            rowBuf[o + x] = (255 shl 24) or (r shl 16) or (g shl 8) or bl
+                        }
+                    }
+                    synchronized(full) { full.setPixels(rowBuf, 0, w, 0, sy0, w, rows) }
+                })
+                y0 += rows
             }
-            full.setPixels(rowBuf, 0, w, 0, y0, w, rows)
-            y0 += rows
+            for (f in pool.invokeAll(jobs)) f.get()
+        } finally {
+            pool.shutdown()
         }
     }
 }
