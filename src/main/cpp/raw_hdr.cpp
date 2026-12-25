@@ -22,12 +22,207 @@ inline int64_t monotonicMs() {
     return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
 }
 
+// Computes raw per-quad motion acceptance weight (0..255) for one bracket frame row-pair
+// using worst-case per-channel Bayer consistency (catches colored motion like orange petals
+// swaying over green leaves where G matches across frames).
+void computeRawMotionRow(
+    const uint16_t* ref0,
+    const uint16_t* ref1,
+    const uint16_t* stripK,
+    int stripS0,
+    int stripS1,
+    const RawTileGrid& grid,
+    int w,
+    int h,
+    int y,
+    float invExpK,
+    int8_t roleK,
+    float blk,
+    float invDyn,
+    float sigmaNormSq,
+    float shotNorm,
+    uint8_t* dstRow
+) {
+    const int qw = w / 2;
+    if (stripK == nullptr || roleK == 0) {
+        std::memset(dstRow, 0, static_cast<size_t>(qw));
+        return;
+    }
+
+    constexpr int kSegWidth = 64;
+    const int numSegs = (w + kSegWidth - 1) / kSegWidth;
+    const float scale = invExpK * invDyn;
+    const float pairScale = std::sqrt(1.0f + invExpK * invExpK);
+
+    for (int s = 0; s < numSegs; ++s) {
+        const int segX0 = s * kSegWidth;
+        const int segX1 = std::min(w, segX0 + kSegWidth);
+        const int midX = (segX0 + segX1) / 2;
+        int sdx = 0, sdy = 0;
+        evalEvenTileShift(grid, w, h, midX, y, sdx, sdy);
+        const int sy = y + sdy;
+        if (sy < stripS0 || (sy + 1) >= stripS1) {
+            for (int x = segX0; x < segX1; x += 2) dstRow[x >> 1] = 0u;
+            continue;
+        }
+        const uint16_t* cmp0 = stripK + static_cast<size_t>(sy - stripS0) * w;
+        const uint16_t* cmp1 = cmp0 + w;
+
+        for (int x = segX0; x < segX1; x += 2) {
+            const int qx = x >> 1;
+            const int sx = x + sdx;
+            if (sx < 0 || sx + 1 >= w) {
+                dstRow[qx] = 0u;
+                continue;
+            }
+
+            const float b[4] = {
+                (static_cast<float>(ref0[x]) - blk) * invDyn,
+                (static_cast<float>(ref0[x + 1]) - blk) * invDyn,
+                (static_cast<float>(ref1[x]) - blk) * invDyn,
+                (static_cast<float>(ref1[x + 1]) - blk) * invDyn
+            };
+            const float c[4] = {
+                (static_cast<float>(cmp0[sx]) - blk) * scale,
+                (static_cast<float>(cmp0[sx + 1]) - blk) * scale,
+                (static_cast<float>(cmp1[sx]) - blk) * scale,
+                (static_cast<float>(cmp1[sx + 1]) - blk) * scale
+            };
+
+            float maxRatio = 0.0f;
+            if (roleK == 1) {
+                // Bright (+EV) shadow frame: tight per-channel noise + 6.5% radiance consistency.
+                for (int j = 0; j < 4; ++j) {
+                    const float chRef = std::max(0.0f, std::max(b[j], c[j]));
+                    const float tol = 2.6f * std::sqrt(sigmaNormSq + shotNorm * chRef) * pairScale + 0.065f * chRef;
+                    const float r = std::fabs(c[j] - b[j]) / std::max(tol, 1e-5f);
+                    if (r > maxRatio) maxRatio = r;
+                }
+            } else {
+                // Dark (-EV) highlight frame: check every unclipped base channel individually AND
+                // reject dark moving objects stepping in front of hard-clipped base highlights.
+                for (int j = 0; j < 4; ++j) {
+                    if (b[j] < 0.92f) {
+                        const float chRef = std::max(0.0f, std::max(b[j], c[j]));
+                        const float tol = 2.8f * std::sqrt(sigmaNormSq + shotNorm * chRef) * pairScale + 0.09f * chRef;
+                        const float r = std::fabs(c[j] - b[j]) / std::max(tol, 1e-5f);
+                        if (r > maxRatio) maxRatio = r;
+                    } else {
+                        const float drop = (b[j] - c[j]) - 0.12f;
+                        if (drop > 0.0f) {
+                            const float r = 1.0f + drop / 0.10f;
+                            if (r > maxRatio) maxRatio = r;
+                        }
+                    }
+                }
+            }
+
+            if (maxRatio <= 1.0f) {
+                dstRow[qx] = 255u;
+            } else if (maxRatio >= 1.75f) {
+                dstRow[qx] = 0u;
+            } else {
+                const float u = (maxRatio - 1.0f) * (1.0f / 0.75f);
+                const float t = 1.0f - u * u;
+                dstRow[qx] = static_cast<uint8_t>(clampInt(static_cast<int>(t * t * 255.0f + 0.5f), 0, 255));
+            }
+        }
+    }
+}
+
+// Separable 5x5 quad min erosion (expands motion rejection by 4 full-res px to remove soft
+// moving-petal rims) followed by a 3x3 binomial feather multiplied by rawMot so no zeroed
+// motion quad can ever leak back in.
+void refineMotionMask(
+    const uint8_t* rawMot,
+    int qw,
+    int qRows,
+    int yOffQ,
+    int outQR,
+    std::vector<uint8_t>& erodeH,
+    std::vector<uint8_t>& erodeV,
+    uint8_t* cleanOut
+) {
+    const size_t totalQ = static_cast<size_t>(qw) * static_cast<size_t>(qRows);
+    if (erodeH.size() < totalQ) erodeH.resize(totalQ);
+    if (erodeV.size() < totalQ) erodeV.resize(totalQ);
+
+    // 1. Horizontal 5-tap min over all haloed quad rows.
+    for (int qy = 0; qy < qRows; ++qy) {
+        const uint8_t* src = rawMot + static_cast<size_t>(qy) * qw;
+        uint8_t* dst = erodeH.data() + static_cast<size_t>(qy) * qw;
+        if (qw < 5) {
+            for (int x = 0; x < qw; ++x) {
+                uint8_t mn = src[x];
+                for (int dx = -2; dx <= 2; ++dx) {
+                    mn = std::min(mn, src[clampInt(x + dx, 0, qw - 1)]);
+                }
+                dst[x] = mn;
+            }
+        } else {
+            for (int x = 0; x < 2; ++x) {
+                uint8_t mn = src[0];
+                for (int nx = 1; nx <= x + 2; ++nx) mn = std::min(mn, src[nx]);
+                dst[x] = mn;
+            }
+            for (int x = 2; x < qw - 2; ++x) {
+                const uint8_t m0 = std::min(src[x - 2], src[x - 1]);
+                const uint8_t m1 = std::min(src[x], src[x + 1]);
+                dst[x] = std::min(std::min(m0, m1), src[x + 2]);
+            }
+            for (int x = qw - 2; x < qw; ++x) {
+                uint8_t mn = src[qw - 1];
+                for (int nx = x - 2; nx < qw - 1; ++nx) mn = std::min(mn, src[nx]);
+                dst[x] = mn;
+            }
+        }
+    }
+
+    // 2. Vertical 5-tap min on rows needed for the 3x3 output feather.
+    const int vStart = std::max(0, yOffQ - 1);
+    const int vEnd = std::min(qRows, yOffQ + outQR + 1);
+    for (int qy = vStart; qy < vEnd; ++qy) {
+        const uint8_t* r0 = erodeH.data() + static_cast<size_t>(clampInt(qy - 2, 0, qRows - 1)) * qw;
+        const uint8_t* r1 = erodeH.data() + static_cast<size_t>(clampInt(qy - 1, 0, qRows - 1)) * qw;
+        const uint8_t* r2 = erodeH.data() + static_cast<size_t>(qy) * qw;
+        const uint8_t* r3 = erodeH.data() + static_cast<size_t>(clampInt(qy + 1, 0, qRows - 1)) * qw;
+        const uint8_t* r4 = erodeH.data() + static_cast<size_t>(clampInt(qy + 2, 0, qRows - 1)) * qw;
+        uint8_t* dst = erodeV.data() + static_cast<size_t>(qy) * qw;
+        for (int x = 0; x < qw; ++x) {
+            const uint8_t m0 = std::min(r0[x], r1[x]);
+            const uint8_t m1 = std::min(r2[x], r3[x]);
+            dst[x] = std::min(std::min(m0, m1), r4[x]);
+        }
+    }
+
+    // 3. 3x3 [1 2 1; 2 4 2; 1 2 1]/16 feather gated by rawMot on output quad rows.
+    for (int p = 0; p < outQR; ++p) {
+        const int qy = yOffQ + p;
+        const uint8_t* ru = erodeV.data() + static_cast<size_t>(clampInt(qy - 1, 0, qRows - 1)) * qw;
+        const uint8_t* rc = erodeV.data() + static_cast<size_t>(qy) * qw;
+        const uint8_t* rd = erodeV.data() + static_cast<size_t>(clampInt(qy + 1, 0, qRows - 1)) * qw;
+        const uint8_t* rRaw = rawMot + static_cast<size_t>(qy) * qw;
+        uint8_t* dst = cleanOut + static_cast<size_t>(p) * qw;
+        for (int x = 0; x < qw; ++x) {
+            const int xm = (x > 0) ? (x - 1) : 0;
+            const int xp = (x + 1 < qw) ? (x + 1) : (qw - 1);
+            const uint32_t acc =
+                static_cast<uint32_t>(ru[xm]) + 2u * ru[x] + ru[xp] +
+                2u * rc[xm] + 4u * rc[x] + 2u * rc[xp] +
+                rd[xm] + 2u * rd[x] + rd[xp];
+            const uint32_t f = (acc + 8u) >> 4;
+            dst[x] = static_cast<uint8_t>((f * static_cast<uint32_t>(rRaw[x]) + 127u) / 255u);
+        }
+    }
+}
+
 // Merges one 64-pixel horizontal segment of a 2-row Bayer pair across an exposure bracket
-// anchored at frame 0 (0 EV), preserving exact R:G:B ratios via 2x2 quad-coupled gates and
-// writing 14-bit linear values scaled to [blk .. outWhite] with highlight headroom above 1.0.
+// anchored at frame 0 (0 EV), preserving exact R:G:B ratios via spatially-eroded quad-coupled
+// motion weights and writing 14-bit linear values with highlight headroom above 1.0.
 void mergeHdrBayerSegment(
     const uint16_t* const* row0Ptrs,
     const uint16_t* const* row1Ptrs,
+    const uint8_t* const* motPtrs,
     const uint8_t* rowValid,
     const int* dx,
     const float* invExp,
@@ -38,8 +233,6 @@ void mergeHdrBayerSegment(
     int segX1,
     float blk,
     float invDyn,
-    float sigmaNormSq,
-    float shotNorm,
     float radToOut,
     float whtOutF,
     uint16_t* out0,
@@ -49,60 +242,50 @@ void mergeHdrBayerSegment(
     const uint16_t* ref0 = row0Ptrs[0];
     const uint16_t* ref1 = row1Ptrs[0];
     uint16_t localMax = maxOutVal;
+    constexpr float kInv255 = 1.0f / 255.0f;
 
     for (int x = segX0; x < segX1; x += 2) {
+        const int qx = x >> 1;
         const float b00 = (static_cast<float>(ref0[x]) - blk) * invDyn;
         const float b01 = (static_cast<float>(ref0[x + 1]) - blk) * invDyn;
         const float b10 = (static_cast<float>(ref1[x]) - blk) * invDyn;
         const float b11 = (static_cast<float>(ref1[x + 1]) - blk) * invDyn;
-
         const float bMax = std::max(std::max(b00, b01), std::max(b10, b11));
-        const float bAvg = 0.25f * (b00 + b01 + b10 + b11);
-        const float baseNoiseVar = sigmaNormSq + shotNorm * std::max(0.0f, bAvg);
 
-        // Pass A: Shadow noise reduction from bright (+EV) frame(s) wherever +EV quad is unclipped.
+        // Pass A: Shadow noise reduction from bright (+EV) frame(s).
+        // Anchors well-exposed midtones (bMax >= 0.38) cleanly to 0 EV so bright subjects never ghost.
         float acc00 = b00;
         float acc01 = b01;
         float acc10 = b10;
         float acc11 = b11;
         float wSum = 1.0f;
 
-        for (int k = 1; k < m; ++k) {
-            if (role[k] != 1 || !rowValid[k]) continue;
-            const int sx = x + dx[k];
-            if (sx < 0 || sx + 1 >= w) continue;
+        const float baseShadowGate = 1.0f - smoothstepF(0.16f, 0.38f, bMax);
+        if (baseShadowGate > 0.001f) {
+            for (int k = 1; k < m; ++k) {
+                if (role[k] != 1 || !rowValid[k]) continue;
+                const uint8_t mU8 = motPtrs[k][qx];
+                if (mU8 == 0u) continue;
+                const int sx = x + dx[k];
+                if (sx < 0 || sx + 1 >= w) continue;
 
-            const float r00 = static_cast<float>(row0Ptrs[k][sx]);
-            const float r01 = static_cast<float>(row0Ptrs[k][sx + 1]);
-            const float r10 = static_cast<float>(row1Ptrs[k][sx]);
-            const float r11 = static_cast<float>(row1Ptrs[k][sx + 1]);
+                const float r00 = static_cast<float>(row0Ptrs[k][sx]);
+                const float r01 = static_cast<float>(row0Ptrs[k][sx + 1]);
+                const float r10 = static_cast<float>(row1Ptrs[k][sx]);
+                const float r11 = static_cast<float>(row1Ptrs[k][sx + 1]);
 
-            const float pRawMax = std::max(std::max(r00, r01), std::max(r10, r11));
-            const float sGate = 1.0f - smoothstepF(0.60f, 0.88f, (pRawMax - blk) * invDyn);
-            if (sGate <= 0.001f) continue;
+                const float pRawMax = std::max(std::max(r00, r01), std::max(r10, r11));
+                const float sGate = (1.0f - smoothstepF(0.55f, 0.84f, (pRawMax - blk) * invDyn)) * baseShadowGate;
+                if (sGate <= 0.001f) continue;
 
-            const float ie = invExp[k];
-            const float scale = ie * invDyn;
-            const float p00 = (r00 - blk) * scale;
-            const float p01 = (r01 - blk) * scale;
-            const float p10 = (r10 - blk) * scale;
-            const float p11 = (r11 - blk) * scale;
-
-            const float d00 = p00 - b00;
-            const float d01 = p01 - b01;
-            const float d10 = p10 - b10;
-            const float d11 = p11 - b11;
-            const float meanD2 = 0.25f * (d00 * d00 + d01 * d01 + d10 * d10 + d11 * d11);
-            const float varPair = baseNoiseVar * (1.0f + ie * ie);
-            const float u = meanD2 / (16.0f * varPair);  // 4.0-sigma quad-coupled Tukey rejection
-            if (u < 1.0f) {
-                const float t = 1.0f - u;
-                const float wMot = t * t;
-                const float wB = std::min(4.0f, 1.0f / ie) * sGate * wMot;
-                acc00 += p00 * wB;
-                acc01 += p01 * wB;
-                acc10 += p10 * wB;
-                acc11 += p11 * wB;
+                const float ie = invExp[k];
+                const float scale = ie * invDyn;
+                const float wMot = static_cast<float>(mU8) * kInv255;
+                const float wB = std::min(3.0f, 1.0f / ie) * sGate * wMot;
+                acc00 += (r00 - blk) * scale * wB;
+                acc01 += (r01 - blk) * scale * wB;
+                acc10 += (r10 - blk) * scale * wB;
+                acc11 += (r11 - blk) * scale * wB;
                 wSum += wB;
             }
         }
@@ -114,13 +297,14 @@ void mergeHdrBayerSegment(
         float outR11 = acc11 * invW;
 
         // Pass B: Highlight recovery from dark (-EV) frame(s) wherever any phase of the base quad nears saturation.
-        const float hGate = smoothstepF(0.72f, 0.94f, bMax);
+        const float hGate = smoothstepF(0.74f, 0.94f, bMax);
         if (hGate > 0.001f) {
-            const float baseAvg = 0.25f * (outR00 + outR01 + outR10 + outR11);
             for (int k = 1; k < m; ++k) {
                 if (role[k] != -1 || !rowValid[k]) continue;
+                const uint8_t mU8 = motPtrs[k][qx];
+                if (mU8 == 0u) break;
                 const int sx = x + dx[k];
-                if (sx < 0 || sx + 1 >= w) continue;
+                if (sx < 0 || sx + 1 >= w) break;
 
                 const float ie = invExp[k];
                 const float scale = ie * invDyn;
@@ -129,23 +313,7 @@ void mergeHdrBayerSegment(
                 const float d10 = (static_cast<float>(row1Ptrs[k][sx]) - blk) * scale;
                 const float d11 = (static_cast<float>(row1Ptrs[k][sx + 1]) - blk) * scale;
 
-                float wMot = 1.0f;
-                if (bMax < 0.94f) {
-                    const float e00 = d00 - outR00;
-                    const float e01 = d01 - outR01;
-                    const float e10 = d10 - outR10;
-                    const float e11 = d11 - outR11;
-                    const float meanD2 = 0.25f * (e00 * e00 + e01 * e01 + e10 * e10 + e11 * e11);
-                    const float varPair = baseNoiseVar * (1.0f + ie * ie);
-                    const float u = meanD2 / (20.25f * varPair);  // 4.5-sigma for amplified dark frame
-                    wMot = (u < 1.0f) ? (1.0f - u) * (1.0f - u) : 0.0f;
-                } else {
-                    // Base quad is hard-clipped; reject dark moving objects that would punch holes in highlights.
-                    const float dAvg = 0.25f * (d00 + d01 + d10 + d11);
-                    if (dAvg < baseAvg - 0.18f) wMot = 0.0f;
-                }
-
-                const float wH = hGate * wMot;
+                const float wH = hGate * (static_cast<float>(mU8) * kInv255);
                 if (wH > 0.001f) {
                     outR00 += (d00 - outR00) * wH;
                     outR01 += (d01 - outR01) * wH;
@@ -331,7 +499,7 @@ std::string mergeRawHdrImpl(
     refL2.g.shrink_to_fit();
     const int64_t alignMs = monotonicMs() - tAlign0;
 
-    // Stage 3: Refine exact linear exposure ratios & read-noise floor, then stream 128-row HDR strips.
+    // Stage 3: Refine exact linear exposure ratios & motion-immune intra-frame noise floor, then stream strips.
     const int64_t tMerge0 = monotonicMs();
     std::vector<FILE*> inFps(static_cast<size_t>(m), nullptr);
     FILE* outFp = nullptr;
@@ -351,9 +519,42 @@ std::string mergeRawHdrImpl(
     outFp = std::fopen(outPath.c_str(), "wb");
     if (outFp == nullptr) return "err: open output failed";
 
+    // Motion-immune intra-frame sensor noise floor from |G1 - G2| / sqrt(2) across 3 bands of Frame 0.
+    // Never inflated by wind or handheld motion, keeping deghosting thresholds razor-tight.
+    float sigmaNorm = 0.005f;
+    {
+        const bool antiDiagG = (cfa == 0 || cfa == 3);
+        std::vector<float> gDiffs;
+        gDiffs.reserve(4096);
+        const int bandYs[3] = {((h / 4) & ~1), ((h / 2) & ~1), (((h * 3) / 4) & ~1)};
+        std::vector<uint16_t> bandBuf(static_cast<size_t>(16) * w);
+        const int xStep = std::max(2, ((w - 8) / 256) & ~1);
+        for (int bIdx = 0; bIdx < 3; ++bIdx) {
+            const int by = bandYs[bIdx];
+            const int bRows = std::min(16, h - by) & ~1;
+            if (bRows < 2) continue;
+            readRawRows(inFps[0], w, by, bRows, bandBuf.data());
+            for (int r = 0; r < bRows; r += 2) {
+                const uint16_t* r0 = bandBuf.data() + static_cast<size_t>(r) * w;
+                const uint16_t* r1 = r0 + w;
+                for (int x = 4; x + 2 < w; x += xStep) {
+                    const float g1 = (static_cast<float>(antiDiagG ? r0[x + 1] : r0[x]) - blk) * invDyn;
+                    const float g2 = (static_cast<float>(antiDiagG ? r1[x] : r1[x + 1]) - blk) * invDyn;
+                    const float gAvg = 0.5f * (g1 + g2);
+                    if (gAvg > 0.008f && gAvg < 0.25f) {
+                        gDiffs.push_back(std::fabs(g1 - g2) * 0.70710678f);
+                    }
+                }
+            }
+        }
+        if (gDiffs.size() >= 64) {
+            const size_t idx40 = (gDiffs.size() * 40) / 100;
+            std::nth_element(gDiffs.begin(), gDiffs.begin() + idx40, gDiffs.end());
+            sigmaNorm = clampFloat(gDiffs[idx40] / 0.5244f, 0.0015f, 0.025f);
+        }
+    }
+
     // Empirical linear exposure ratio refinement on unclipped overlap pixels for seamless tone handoffs.
-    float sigmaNorm = 0.014f;
-    bool hasSigmaFromBright = false;
     {
         const int midY = ((h / 2) & ~1);
         const int calRows = std::min(32, h - midY);
@@ -363,7 +564,6 @@ std::string mergeRawHdrImpl(
             readRawRows(inFps[0], w, midY, calRows, bRef.data());
             const float loOverlap = blk + 0.06f * dynRange;
             const float hiOverlap = blk + 0.78f * dynRange;
-            const float lowNoiseCut = blk + 0.35f * dynRange;
 
             for (int k = 1; k < m; ++k) {
                 int cdx = 0, cdy = 0;
@@ -396,32 +596,6 @@ std::string mergeRawHdrImpl(
                         invExp[k] = emp;
                     }
                 }
-
-                // Estimate base read noise (prefer bright frame since its scaled noise is ~16x lower in variance).
-                const bool isBright = (invExp[k] < 0.85f);
-                if (isBright || !hasSigmaFromBright) {
-                    std::vector<float> diffs;
-                    diffs.reserve(2048);
-                    for (int r = 0; r < calRows; r += 2) {
-                        const uint16_t* p0 = bRef.data() + static_cast<size_t>(r) * w;
-                        const uint16_t* pk = bCmp.data() + static_cast<size_t>(r) * w;
-                        for (int x = xStart; x < xEnd; x += xStep) {
-                            const float v0 = static_cast<float>(p0[x]);
-                            const float vk = static_cast<float>(pk[x + cdx]);
-                            if (v0 < lowNoiseCut && vk < hiOverlap) {
-                                const float d = std::fabs(((vk - blk) * invExp[k] - (v0 - blk)) * invDyn);
-                                diffs.push_back(d);
-                            }
-                        }
-                    }
-                    if (diffs.size() >= 64) {
-                        const size_t idx40 = (diffs.size() * 40) / 100;
-                        std::nth_element(diffs.begin(), diffs.begin() + idx40, diffs.end());
-                        const float scalePair = 0.5244f * std::sqrt(1.0f + invExp[k] * invExp[k]);
-                        sigmaNorm = clampFloat(diffs[idx40] / scalePair, 0.004f, 0.055f);
-                        if (isBright) hasSigmaFromBright = true;
-                    }
-                }
             }
         }
     }
@@ -444,17 +618,24 @@ std::string mergeRawHdrImpl(
     const float radToOut = outDyn / headroom;
     const float whtOutF = static_cast<float>(outWhite);
     const float sigmaNormSq = sigmaNorm * sigmaNorm;
-    const float shotNorm = std::max(1.0f / 2500.0f, sigmaNorm * 0.18f);
+    const float shotNorm = std::max(1.0f / 3500.0f, sigmaNorm * 0.12f);
 
     constexpr int kStripRows = 128;
+    constexpr int kHaloRows = 6;   // 3 quad rows = exact radius of 5x5 erosion (2) + 3x3 feather (1) -> 0 seam
     constexpr int kSegWidth = 64;
     const int numSegs = (w + kSegWidth - 1) / kSegWidth;
+    const int qw = w / 2;
 
     std::vector<std::vector<uint16_t>> strips(static_cast<size_t>(m));
-    strips[0].resize(static_cast<size_t>(kStripRows) * static_cast<size_t>(w));
+    strips[0].resize(static_cast<size_t>(kStripRows + 2 * kHaloRows) * static_cast<size_t>(w));
     std::vector<uint16_t> outStrip(static_cast<size_t>(kStripRows) * static_cast<size_t>(w));
     std::vector<int> readS0(static_cast<size_t>(m), 0);
     std::vector<int> readS1(static_cast<size_t>(m), 0);
+
+    std::vector<std::vector<uint8_t>> rawMot(static_cast<size_t>(m));
+    std::vector<std::vector<uint8_t>> cleanMot(static_cast<size_t>(m));
+    std::vector<uint8_t> erodeH;
+    std::vector<uint8_t> erodeV;
 
     const unsigned hwThreads = std::thread::hardware_concurrency();
     const int numThreads = static_cast<int>(std::min(4u, std::max(1u, hwThreads)));
@@ -462,12 +643,20 @@ std::string mergeRawHdrImpl(
 
     for (int y0 = 0; y0 < h; y0 += kStripRows) {
         const int rows = std::min(kStripRows, h - y0);
-        readRawRows(inFps[0], w, y0, rows, strips[0].data());
-        readS0[0] = y0;
-        readS1[0] = y0 + rows;
+        const int py0 = std::max(0, y0 - kHaloRows);
+        const int py1 = std::min(h, y0 + rows + kHaloRows);
+        const int pRows = py1 - py0;
+        const int qRows = pRows / 2;
+        const int yOffQ = (y0 - py0) / 2;
+        const int outQR = rows / 2;
 
-        const int yLast = y0 + rows - 2;
+        readRawRows(inFps[0], w, py0, pRows, strips[0].data());
+        readS0[0] = py0;
+        readS1[0] = py1;
+
+        const int pyLast = py1 - 2;
         for (int k = 1; k < m; ++k) {
+            if (role[k] == 0) continue;
             int minSy = h;
             int maxSy = -2;
             for (int s = 0; s < numSegs; ++s) {
@@ -475,10 +664,10 @@ std::string mergeRawHdrImpl(
                 const int segX1 = std::min(w, segX0 + kSegWidth);
                 const int midX = (segX0 + segX1) / 2;
                 int d0x, d0y, d1x, d1y;
-                evalEvenTileShift(tileGrids[k], w, h, midX, y0, d0x, d0y);
-                evalEvenTileShift(tileGrids[k], w, h, midX, yLast, d1x, d1y);
-                minSy = std::min(minSy, std::min(y0 + d0y, yLast + d1y));
-                maxSy = std::max(maxSy, std::max(y0 + d0y, yLast + d1y));
+                evalEvenTileShift(tileGrids[k], w, h, midX, py0, d0x, d0y);
+                evalEvenTileShift(tileGrids[k], w, h, midX, pyLast, d1x, d1y);
+                minSy = std::min(minSy, std::min(py0 + d0y, pyLast + d1y));
+                maxSy = std::max(maxSy, std::max(py0 + d0y, pyLast + d1y));
             }
             const int s0 = clampInt(minSy, 0, h);
             const int s1 = clampInt(maxSy + 2, s0, h);
@@ -487,24 +676,77 @@ std::string mergeRawHdrImpl(
             const size_t needSamples = static_cast<size_t>(s1 - s0) * static_cast<size_t>(w);
             if (strips[k].size() < needSamples) strips[k].resize(needSamples);
             if (s1 > s0) readRawRows(inFps[k], w, s0, s1 - s0, strips[k].data());
+
+            const size_t needRawMot = static_cast<size_t>(qRows) * static_cast<size_t>(qw);
+            const size_t needCleanMot = static_cast<size_t>(outQR) * static_cast<size_t>(qw);
+            if (rawMot[k].size() < needRawMot) rawMot[k].resize(needRawMot);
+            if (cleanMot[k].size() < needCleanMot) cleanMot[k].resize(needCleanMot);
         }
 
-        const int rowPairs = rows / 2;
+        // Step A: Parallel per-quad raw motion detection across haloed strip rows.
+        auto workMot = [&](int qStart, int qEnd) {
+            for (int qy = qStart; qy < qEnd; ++qy) {
+                const int r = qy * 2;
+                const int y = py0 + r;
+                const uint16_t* refR0 = strips[0].data() + static_cast<size_t>(r) * w;
+                const uint16_t* refR1 = refR0 + w;
+                for (int k = 1; k < m; ++k) {
+                    if (role[k] == 0) continue;
+                    computeRawMotionRow(
+                        refR0, refR1,
+                        (readS1[k] > readS0[k]) ? strips[k].data() : nullptr,
+                        readS0[k], readS1[k],
+                        tileGrids[k], w, h, y,
+                        invExp[k], role[k], blk, invDyn, sigmaNormSq, shotNorm,
+                        rawMot[k].data() + static_cast<size_t>(qy) * qw
+                    );
+                }
+            }
+        };
+
+        if (numThreads <= 1 || qRows < 8) {
+            workMot(0, qRows);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(static_cast<size_t>(numThreads - 1));
+            for (int t = 1; t < numThreads; ++t) {
+                const int qs = (qRows * t) / numThreads;
+                const int qe = (qRows * (t + 1)) / numThreads;
+                workers.emplace_back(workMot, qs, qe);
+            }
+            workMot(0, qRows / numThreads);
+            for (auto& th : workers) th.join();
+        }
+
+        // Step B: Spatial 5x5 quad erosion + 3x3 feather per active bracket frame.
+        for (int k = 1; k < m; ++k) {
+            if (role[k] == 0) continue;
+            refineMotionMask(rawMot[k].data(), qw, qRows, yOffQ, outQR, erodeH, erodeV, cleanMot[k].data());
+        }
+
+        // Step C: Parallel Bayer HDR strip fusion using the spatially-cleaned motion weights.
         std::vector<uint16_t> threadMax(static_cast<size_t>(numThreads), 0);
         auto workPairs = [&](int tid, int pStart, int pEnd) {
             const uint16_t* r0Ptrs[4];
             const uint16_t* r1Ptrs[4];
+            const uint8_t* motPtrs[4];
             uint8_t rValid[4];
             int segDx[4];
             uint16_t localMax = 0;
 
             for (int p = pStart; p < pEnd; ++p) {
-                const int r = p * 2;
-                const int y = y0 + r;
-                const uint16_t* refR0 = strips[0].data() + static_cast<size_t>(r) * w;
-                const uint16_t* refR1 = strips[0].data() + static_cast<size_t>(r + 1) * w;
-                uint16_t* outR0 = outStrip.data() + static_cast<size_t>(r) * w;
-                uint16_t* outR1 = outStrip.data() + static_cast<size_t>(r + 1) * w;
+                const int rOut = p * 2;
+                const int rRef = (yOffQ + p) * 2;
+                const int y = y0 + rOut;
+                const uint16_t* refR0 = strips[0].data() + static_cast<size_t>(rRef) * w;
+                const uint16_t* refR1 = refR0 + w;
+                uint16_t* outR0 = outStrip.data() + static_cast<size_t>(rOut) * w;
+                uint16_t* outR1 = outR0 + w;
+
+                motPtrs[0] = nullptr;
+                for (int k = 1; k < m; ++k) {
+                    motPtrs[k] = (role[k] != 0) ? (cleanMot[k].data() + static_cast<size_t>(p) * qw) : nullptr;
+                }
 
                 for (int s = 0; s < numSegs; ++s) {
                     const int segX0 = s * kSegWidth;
@@ -517,6 +759,13 @@ std::string mergeRawHdrImpl(
                     segDx[0] = 0;
 
                     for (int k = 1; k < m; ++k) {
+                        if (role[k] == 0) {
+                            rValid[k] = 0;
+                            r0Ptrs[k] = nullptr;
+                            r1Ptrs[k] = nullptr;
+                            segDx[k] = 0;
+                            continue;
+                        }
                         int sdx = 0, sdy = 0;
                         evalEvenTileShift(tileGrids[k], w, h, midX, y, sdx, sdy);
                         const int sy = y + sdy;
@@ -534,9 +783,9 @@ std::string mergeRawHdrImpl(
                     }
 
                     mergeHdrBayerSegment(
-                        r0Ptrs, r1Ptrs, rValid, segDx, invExp.data(), role.data(),
+                        r0Ptrs, r1Ptrs, motPtrs, rValid, segDx, invExp.data(), role.data(),
                         m, w, segX0, segX1,
-                        blk, invDyn, sigmaNormSq, shotNorm, radToOut, whtOutF,
+                        blk, invDyn, radToOut, whtOutF,
                         outR0, outR1, localMax
                     );
                 }
@@ -544,17 +793,17 @@ std::string mergeRawHdrImpl(
             threadMax[static_cast<size_t>(tid)] = localMax;
         };
 
-        if (numThreads <= 1 || rowPairs < 8) {
-            workPairs(0, 0, rowPairs);
+        if (numThreads <= 1 || outQR < 8) {
+            workPairs(0, 0, outQR);
         } else {
             std::vector<std::thread> workers;
             workers.reserve(static_cast<size_t>(numThreads - 1));
             for (int t = 1; t < numThreads; ++t) {
-                const int ps = (rowPairs * t) / numThreads;
-                const int pe = (rowPairs * (t + 1)) / numThreads;
+                const int ps = (outQR * t) / numThreads;
+                const int pe = (outQR * (t + 1)) / numThreads;
                 workers.emplace_back(workPairs, t, ps, pe);
             }
-            workPairs(0, 0, rowPairs / numThreads);
+            workPairs(0, 0, outQR / numThreads);
             for (auto& th : workers) th.join();
         }
         for (uint16_t mx : threadMax) {
