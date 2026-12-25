@@ -114,8 +114,13 @@ class PortraitShooter(
 
                     // Radius 3..18 px at 1024-px scale (~12..72 px equivalent bokeh at 12 MP).
                     val radius = 3f + (blurPct.coerceIn(10, 100) - 10) * 15f / 90f
-                    val bgBlur = maskedDiscBokeh(smallPx, mask, bw, bh, radius)
+                    val tBlur0 = System.currentTimeMillis()
+                    val gpuRes = PortraitBlurGpu.maskedDiscBokeh(smallPx, mask, bw, bh, radius)
+                    val usedGpu = gpuRes.pixels != null
+                    val bgBlur = gpuRes.pixels ?: maskedDiscBokeh(smallPx, mask, bw, bh, radius)
+                    val tBlur1 = System.currentTimeMillis()
                     compositeFull(full, bgBlur, mask, bw, bh)
+                    val tComp1 = System.currentTimeMillis()
 
                     FileOutputStream(resultFile).use { full.compress(Bitmap.CompressFormat.JPEG, 97, it) }
                     full.recycle()
@@ -125,7 +130,8 @@ class PortraitShooter(
                     val name = "STEADY_PORTRAIT_$stamp.jpg"
                     val ok = saveToPictures(context, resultFile, name)
                     val secs = (System.currentTimeMillis() - started) / 1000.0
-                    message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, blur $blurPct%%, done in %.1f s".format(secs)
+                    val profile = "Profile(gpu=$usedGpu, ${gpuRes.note}): seg=${tBlur0 - started}ms blur=${tBlur1 - tBlur0}ms comp=${tComp1 - tBlur1}ms (${bw}x$bh)"
+                    message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, blur $blurPct%%, done in %.1f s".format(secs) + "\n" + profile
                     else "Saving the portrait photo failed"
                 }
             } catch (e: OutOfMemoryError) {
