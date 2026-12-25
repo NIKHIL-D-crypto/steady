@@ -55,6 +55,7 @@ object NativeCore {
         gridCols: Int, gridRows: Int, dxGrids: FloatArray, dyGrids: FloatArray, out: IntArray
     )
     private external fun nativeProbeDng(path: String): String
+    private external fun nativeProbeVulkan(): String
     private external fun nativeStackRawFiles(
         paths: Array<String>, outPath: String, w: Int, h: Int,
         cfa: Int, blackLevel: Float, whiteLevel: Int, outRefIdx: IntArray
@@ -187,6 +188,12 @@ object NativeCore {
         if (!available) return "native unavailable"
         if (path.isBlank()) return "err: empty path"
         return runCatching { nativeProbeDng(path) }.getOrElse { "err: ${it.message ?: it.javaClass.simpleName}" }
+    }
+
+    fun probeVulkan(): String {
+        if (!available) return "Vulkan Compute: unavailable (native lib unavailable)"
+        return runCatching { nativeProbeVulkan() }
+            .getOrElse { "Vulkan Compute: err (${it.message ?: it.javaClass.simpleName})" }
     }
 
     fun stackRawFiles(
