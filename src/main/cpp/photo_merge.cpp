@@ -1,3 +1,4 @@
+// Native still-photo fusion, burst stacking, and super-resolution kernels.
 #include <jni.h>
 #include <algorithm>
 #include <cmath>
@@ -97,6 +98,61 @@ void edgeBlurImpl(
     }
 }
 
+inline float srgbToLinScalar(float u) {
+    return (u <= 0.04045f) ? (u * (1.0f / 12.92f)) : std::pow((u + 0.055f) * (1.0f / 1.055f), 2.4f);
+}
+
+struct SrgbLuts {
+    static constexpr int kEncSize = 4096;
+    static constexpr float kEncMin = 0.0031308f;
+    static constexpr float kEncScale = static_cast<float>(kEncSize) / (1.0f - kEncMin);
+    float toLin[256];
+    uint8_t toSrgb[kEncSize + 1];
+
+    SrgbLuts() {
+        for (int v = 0; v < 256; ++v) {
+            toLin[v] = srgbToLinScalar(static_cast<float>(v) * (1.0f / 255.0f));
+        }
+        for (int i = 0; i <= kEncSize; ++i) {
+            const float l = kEncMin + (1.0f - kEncMin) * (static_cast<float>(i) / static_cast<float>(kEncSize));
+            const float u = 1.055f * std::pow(l, 1.0f / 2.4f) - 0.055f;
+            toSrgb[i] = static_cast<uint8_t>(clampInt(static_cast<int>(u * 255.0f + 0.5f), 0, 255));
+        }
+    }
+
+    inline uint8_t encode(float l) const {
+        if (l <= 0.0f) return 0u;
+        if (l >= 1.0f) return 255u;
+        if (l <= kEncMin) return static_cast<uint8_t>(clampInt(static_cast<int>(l * (12.92f * 255.0f) + 0.5f), 0, 255));
+        const int idx = clampInt(static_cast<int>((l - kEncMin) * kEncScale + 0.5f), 0, kEncSize);
+        return toSrgb[idx];
+    }
+};
+
+const SrgbLuts& srgbLuts() {
+    static const SrgbLuts kLuts;
+    return kLuts;
+}
+
+// Solves c > 0 for C1-continuous photographic log-shoulder: (1 - K) * c = ln(1 + c * (W - K)).
+float solveShoulderC(float knee, float whitePt) {
+    if (whitePt <= 1.001f) return 0.0f;
+    float lo = 1e-4f;
+    float hi = 64.0f;
+    const float span = whitePt - knee;
+    const float head = 1.0f - knee;
+    for (int iter = 0; iter < 40; ++iter) {
+        const float mid = 0.5f * (lo + hi);
+        if (head * mid < std::log(1.0f + mid * span)) lo = mid;
+        else hi = mid;
+    }
+    return 0.5f * (lo + hi);
+}
+
+// Linearized exposure-aware HDR strip fusion with per-pixel motion/chromaticity deghosting
+// and C1 photographic log-shoulder highlight compression.
+// Convention (keeps JNI ABI unchanged): darkLift[1..255] = srgbToLin(v/255) * darkGain (so [255] == darkGain),
+// and darkLift[0] = -brightGain (< 0). Falls back cleanly if a legacy [0..1] LUT is passed.
 void hdrFuseStripImpl(
     const int32_t* px0,
     const int32_t* pxDark,
@@ -113,6 +169,40 @@ void hdrFuseStripImpl(
     int32_t* out
 ) {
     constexpr float kInv255 = 1.0f / 255.0f;
+    constexpr float kKnee = 0.55f;  // ~sRGB 196/255: leaves midtones untouched (C1 slope=1 at knee)
+    const SrgbLuts& luts = srgbLuts();
+
+    const bool hasLinearMeta = (darkLift[0] < -0.5f);
+    const float darkGain = clampFloat(darkLift[255], 1.0f, 16.0f);
+    const float brightGain = hasLinearMeta ? clampFloat(-darkLift[0], 1.0f, 16.0f) : 4.0f;
+    const float invBrightGain = 1.0f / brightGain;
+
+    // Precompute 1024-entry shoulder LUT on [kKnee, whitePt] so highlight tone-mapping needs zero logf() per pixel.
+    const bool useShoulder = (pxDark != nullptr && darkGain > 1.05f);
+    const float whitePt = useShoulder ? std::max(1.25f, darkGain) : 1.0f;
+    constexpr int kShSize = 1024;
+    float shLut[kShSize + 1];
+    float shInvSpan = 0.0f;
+    if (useShoulder) {
+        const float span = whitePt - kKnee;
+        shInvSpan = static_cast<float>(kShSize) / span;
+        const float c = solveShoulderC(kKnee, whitePt);
+        const float invDen = 1.0f / std::log(1.0f + c * span);
+        for (int i = 0; i <= kShSize; ++i) {
+            const float dx = span * (static_cast<float>(i) / static_cast<float>(kShSize));
+            shLut[i] = kKnee + (1.0f - kKnee) * (std::log(1.0f + c * dx) * invDen);
+        }
+    }
+
+    auto applyShoulder = [&](float v) -> float {
+        if (!useShoulder || v <= kKnee) return v;
+        if (v >= whitePt) return 1.0f;
+        const float pos = (v - kKnee) * shInvSpan;
+        const int idx = std::min(kShSize - 1, static_cast<int>(pos));
+        const float frac = pos - static_cast<float>(idx);
+        return shLut[idx] + (shLut[idx + 1] - shLut[idx]) * frac;
+    };
+
     std::vector<int> xi(w);
     std::vector<int> xi1(w);
     std::vector<float> xt(w);
@@ -150,50 +240,173 @@ void hdrFuseStripImpl(
             const int p11 = r1 + b;
 
             const uint32_t c0 = static_cast<uint32_t>(px0[o + x]);
-            float outR = static_cast<float>((c0 >> 16) & 255u) * kInv255;
-            float outG = static_cast<float>((c0 >> 8) & 255u) * kInv255;
-            float outB = static_cast<float>(c0 & 255u) * kInv255;
-            const float l0 = lumaF(outR, outG, outB);
+            const uint32_t r0u = (c0 >> 16) & 255u;
+            const uint32_t g0u = (c0 >> 8) & 255u;
+            const uint32_t b0u = c0 & 255u;
+            const float r0s = static_cast<float>(r0u) * kInv255;
+            const float g0s = static_cast<float>(g0u) * kInv255;
+            const float b0s = static_cast<float>(b0u) * kInv255;
+            const float max0s = std::max(r0s, std::max(g0s, b0s));
+            const float l0s = lumaF(r0s, g0s, b0s);
 
-            if (pxDark != nullptr) {
+            const float lin0R = luts.toLin[r0u];
+            const float lin0G = luts.toLin[g0u];
+            const float lin0B = luts.toLin[b0u];
+            const float y0Lin = lumaF(lin0R, lin0G, lin0B);
+
+            float hdrR = lin0R;
+            float hdrG = lin0G;
+            float hdrB = lin0B;
+            bool touched = false;
+
+            // 1. Highlight recovery from darker shot (-EV) in linear light with deghosting.
+            if (pxDark != nullptr && max0s > 0.66f) {
                 const float wd = wDark[p00] * w00 + wDark[p10] * w10 + wDark[p01] * w01 + wDark[p11] * w11;
                 if (wd > 0.002f) {
                     const uint32_t cd = static_cast<uint32_t>(pxDark[o + x]);
-                    const float rd = darkLift[(cd >> 16) & 255u];
-                    const float gd = darkLift[(cd >> 8) & 255u];
-                    const float bd = darkLift[cd & 255u];
-                    const float pixGate = smoothstepF(0.70f, 0.92f, std::max(outR, std::max(outG, outB)));
-                    const float wEff = wd * pixGate;
-                    if (wEff > 0.002f && lumaF(rd, gd, bd) <= l0 + 0.05f) {
-                        outR += (rd - outR) * wEff;
-                        outG += (gd - outG) * wEff;
-                        outB += (bd - outB) * wEff;
+                    const uint32_t rdu = (cd >> 16) & 255u;
+                    const uint32_t gdu = (cd >> 8) & 255u;
+                    const uint32_t bdu = cd & 255u;
+                    const float dR = luts.toLin[rdu] * darkGain;
+                    const float dG = luts.toLin[gdu] * darkGain;
+                    const float dB = luts.toLin[bdu] * darkGain;
+                    const float yD = lumaF(dR, dG, dB);
+
+                    // Deghost 1A: reject dark moving object stepping in front of a bright highlight.
+                    const float dropRatio = yD / std::max(y0Lin, 0.02f);
+                    float gDark = smoothstepF(0.42f, 0.72f, dropRatio);
+
+                    // Deghost 1B: where shot 0 is not yet fully clipped, reject bright/colored moving objects.
+                    const float unclipped = 1.0f - smoothstepF(0.86f, 0.98f, max0s);
+                    if (unclipped > 0.01f && gDark > 0.002f) {
+                        const float hiGate = 1.0f - smoothstepF(1.75f, 3.00f, dropRatio);
+                        const float s0Sum = lin0R + lin0G + lin0B + 1e-4f;
+                        const float sDSum = dR + dG + dB + 1e-4f;
+                        const float cDiff = std::fabs(lin0R / s0Sum - dR / sDSum) +
+                                            std::fabs(lin0G / s0Sum - dG / sDSum) +
+                                            std::fabs(lin0B / s0Sum - dB / sDSum);
+                        const float chGate = 1.0f - smoothstepF(0.22f, 0.50f, cDiff);
+                        const float uGate = hiGate * chGate;
+                        gDark *= (1.0f - unclipped) + unclipped * uGate;
+                    }
+
+                    // Deghost 1C: check individually unclipped channels (catches colored ghost over partial-clip sunset).
+                    if (gDark > 0.002f) {
+                        auto checkCh = [&](float s0Ch, float l0Ch, float dCh) {
+                            if (s0Ch < 0.85f) {
+                                const float hiLim = l0Ch * 2.2f + 0.08f;
+                                if (dCh > hiLim) {
+                                    gDark *= (1.0f - smoothstepF(hiLim, hiLim * 1.7f + 0.06f, dCh));
+                                }
+                                const float loLim = l0Ch * 0.42f - 0.03f;
+                                if (dCh < loLim) {
+                                    gDark *= smoothstepF(std::max(0.0f, loLim * 0.4f), loLim, dCh);
+                                }
+                            }
+                        };
+                        checkCh(r0s, lin0R, dR);
+                        checkCh(g0s, lin0G, dG);
+                        checkCh(b0s, lin0B, dB);
+                    }
+
+                    const float pixGate = smoothstepF(0.68f, 0.94f, max0s);
+                    const float wEff = wd * pixGate * gDark;
+                    if (wEff > 0.002f) {
+                        hdrR += (dR - hdrR) * wEff;
+                        hdrG += (dG - hdrG) * wEff;
+                        hdrB += (dB - hdrB) * wEff;
+                        touched = true;
                     }
                 }
             }
 
-            if (pxBright != nullptr) {
+            // 2. Shadow recovery from brighter shot (+EV) in linear light with deghosting + black-preserving lift.
+            if (pxBright != nullptr && l0s < 0.31f) {
                 const float wb = wBright[p00] * w00 + wBright[p10] * w10 + wBright[p01] * w01 + wBright[p11] * w11;
                 if (wb > 0.002f) {
                     const uint32_t cb = static_cast<uint32_t>(pxBright[o + x]);
-                    const float rb = static_cast<float>((cb >> 16) & 255u) * kInv255;
-                    const float gb = static_cast<float>((cb >> 8) & 255u) * kInv255;
-                    const float bb = static_cast<float>(cb & 255u) * kInv255;
-                    const float pixGate = 1.0f - smoothstepF(0.06f, 0.28f, l0);
-                    const float wEff = wb * pixGate;
-                    if (wEff > 0.002f && lumaF(rb, gb, bb) > l0) {
-                        outR += (rb - outR) * wEff;
-                        outG += (gb - outG) * wEff;
-                        outB += (bb - outB) * wEff;
+                    const uint32_t rbu = (cb >> 16) & 255u;
+                    const uint32_t gbu = (cb >> 8) & 255u;
+                    const uint32_t bbu = cb & 255u;
+                    const float maxBs = static_cast<float>(std::max(rbu, std::max(gbu, bbu))) * kInv255;
+
+                    const float bR = luts.toLin[rbu] * invBrightGain;
+                    const float bG = luts.toLin[gbu] * invBrightGain;
+                    const float bB = luts.toLin[bbu] * invBrightGain;
+                    const float yB = lumaF(bR, bG, bB);
+
+                    // Deghost 2A: bright shot clipped white inside a dark shadow = bright moving ghost.
+                    float gBright = 1.0f - smoothstepF(0.86f, 0.98f, maxBs);
+                    // Deghost 2B: linear radiance consistency with 0.006 quantization floor.
+                    if (gBright > 0.002f) {
+                        const float ratio = (yB + 0.006f) / (y0Lin + 0.006f);
+                        const float hiGate = 1.0f - smoothstepF(1.85f, 3.20f, ratio);
+                        const float loGate = smoothstepF(0.25f, 0.50f, ratio);
+                        gBright *= hiGate * loGate;
+                    }
+                    // Deghost 2C: chromaticity consistency above deep shadow noise floor.
+                    if (gBright > 0.002f && y0Lin > 0.012f && yB > 0.012f) {
+                        const float s0Sum = lin0R + lin0G + lin0B + 1e-4f;
+                        const float sBSum = bR + bG + bB + 1e-4f;
+                        const float cDiff = std::fabs(lin0R / s0Sum - bR / sBSum) +
+                                            std::fabs(lin0G / s0Sum - bG / sBSum) +
+                                            std::fabs(lin0B / s0Sum - bB / sBSum);
+                        gBright *= (1.0f - smoothstepF(0.28f, 0.60f, cDiff));
+                    }
+
+                    const float pixGate = 1.0f - smoothstepF(0.04f, 0.30f, l0s);
+                    const float wEff = wb * pixGate * gBright;
+                    if (wEff > 0.002f) {
+                        // Replace noisy 8-bit shot-0 shadow with clean exposure-matched linear shadow, then lift gently.
+                        const float cleanR = hdrR + (bR - hdrR) * wEff;
+                        const float cleanG = hdrG + (bG - hdrG) * wEff;
+                        const float cleanB = hdrB + (bB - hdrB) * wEff;
+                        const float yClean = lumaF(cleanR, cleanG, cleanB);
+                        const float lift = 1.0f + wEff * 1.15f * (1.0f - smoothstepF(0.0f, 0.10f, yClean));
+                        hdrR = cleanR * lift;
+                        hdrG = cleanG * lift;
+                        hdrB = cleanB * lift;
+                        touched = true;
                     }
                 }
             }
 
-            const int ir = static_cast<int>(clampFloat(outR, 0.0f, 1.0f) * 255.0f + 0.5f);
-            const int ig = static_cast<int>(clampFloat(outG, 0.0f, 1.0f) * 255.0f + 0.5f);
-            const int ib = static_cast<int>(clampFloat(outB, 0.0f, 1.0f) * 255.0f + 0.5f);
-            out[o + x] = static_cast<int32_t>((255u << 24) | (static_cast<uint32_t>(ir) << 16) |
-                                              (static_cast<uint32_t>(ig) << 8) | static_cast<uint32_t>(ib));
+            // 3. Hue-preserving photographic shoulder compression (strictly monotonic above kKnee).
+            const float mIn = std::max(hdrR, std::max(hdrG, hdrB));
+            if (useShoulder && mIn > kKnee) {
+                const float yIn = lumaF(hdrR, hdrG, hdrB);
+                if (yIn > kKnee) {
+                    const float yOut = applyShoulder(yIn);
+                    const float sc = yOut / yIn;
+                    hdrR *= sc;
+                    hdrG *= sc;
+                    hdrB *= sc;
+                    const float mScaled = std::max(hdrR, std::max(hdrG, hdrB));
+                    if (mScaled > 1.0f && mScaled > yOut + 1e-5f) {
+                        const float desat = (1.0f - yOut) / (mScaled - yOut);
+                        hdrR = yOut + (hdrR - yOut) * desat;
+                        hdrG = yOut + (hdrG - yOut) * desat;
+                        hdrB = yOut + (hdrB - yOut) * desat;
+                    }
+                } else if (mIn > 1.0f) {
+                    // Vivid saturated color with yIn <= kKnee but one channel > 1.0: compress peak smoothly.
+                    const float mOut = applyShoulder(mIn);
+                    const float desat = (mOut - yIn) / std::max(1e-5f, mIn - yIn);
+                    hdrR = yIn + (hdrR - yIn) * desat;
+                    hdrG = yIn + (hdrG - yIn) * desat;
+                    hdrB = yIn + (hdrB - yIn) * desat;
+                }
+                touched = true;
+            }
+
+            if (!touched) {
+                out[o + x] = static_cast<int32_t>(c0 | (255u << 24));
+            } else {
+                const uint32_t ir = luts.encode(hdrR);
+                const uint32_t ig = luts.encode(hdrG);
+                const uint32_t ib = luts.encode(hdrB);
+                out[o + x] = static_cast<int32_t>((255u << 24) | (ir << 16) | (ig << 8) | ib);
+            }
         }
     }
 }
