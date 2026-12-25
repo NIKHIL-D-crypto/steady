@@ -451,123 +451,444 @@ void burstMergeStripImpl(
     }
 }
 
+// Separable 3x3 binomial forward PSF ([0.25, 0.5, 0.25] H then V) on the 2x HR luma grid.
+void blurHrBinomial(const float* src, float* tmp, float* dst, int hrW, int hrH) {
+    for (int y = 0; y < hrH; ++y) {
+        const float* s = src + static_cast<size_t>(y) * hrW;
+        float* t = tmp + static_cast<size_t>(y) * hrW;
+        if (hrW == 1) {
+            t[0] = s[0];
+        } else {
+            t[0] = 0.75f * s[0] + 0.25f * s[1];
+            for (int x = 1; x < hrW - 1; ++x) {
+                t[x] = 0.25f * s[x - 1] + 0.50f * s[x] + 0.25f * s[x + 1];
+            }
+            t[hrW - 1] = 0.25f * s[hrW - 2] + 0.75f * s[hrW - 1];
+        }
+    }
+    for (int y = 0; y < hrH; ++y) {
+        const float* r0 = tmp + static_cast<size_t>(std::max(0, y - 1)) * hrW;
+        const float* r1 = tmp + static_cast<size_t>(y) * hrW;
+        const float* r2 = tmp + static_cast<size_t>(std::min(hrH - 1, y + 1)) * hrW;
+        float* d = dst + static_cast<size_t>(y) * hrW;
+        int x = 0;
+#if STEADY_HAS_NEON
+        const float32x4_t c25 = vdupq_n_f32(0.25f);
+        const float32x4_t c50 = vdupq_n_f32(0.50f);
+        for (; x + 4 <= hrW; x += 4) {
+            float32x4_t v = vmulq_f32(vld1q_f32(r1 + x), c50);
+            v = vmlaq_f32(v, vaddq_f32(vld1q_f32(r0 + x), vld1q_f32(r2 + x)), c25);
+            vst1q_f32(d + x, v);
+        }
+#endif
+        for (; x < hrW; ++x) {
+            d[x] = 0.25f * (r0[x] + r2[x]) + 0.50f * r1[x];
+        }
+    }
+}
+
+// Genuine 2x Multi-Frame Super-Resolution (MFSR) strip reconstruction from unwarped raw frames:
+//  1. Directly scatters raw unwarped subpixel samples onto a 2x finer HR luma grid using a sharp 2x2
+//     bilinear splat (zero bilinear pre-warp blur, zero holes even at zero shift, 4x fewer writes than 4x4).
+//  2. Gates moving objects by comparing each frame pixel against bilinearly interpolated ref luma with
+//     2x2-max local-gradient tolerance so sharp 1-px edges keep full weight while ghosts are dropped.
+//  3. Runs 2 fast passes of noise-cored Iterative Back-Projection (IBP) on the 2x HR luma grid using
+//     cached subpixel HR coordinates (zero per-iteration warp/grid math) and NEON separable binomial PSF.
+//  4. Downsamples 2x HR luma cleanly with a centered 4-tap [-1, 9, 9, -1]/16 kernel and merges
+//     edge-guided denoised 1x chroma back into ARGB output.
 void superResStripImpl(
     const int32_t* const* frames,
+    const int32_t* s0Arr,
+    const int32_t* s1Arr,
     const float* frameW,
     int m,
     int w,
-    int ph,
-    int yOffset,
-    int outRows,
-    const float* weights,
+    int h,
+    int py0,
+    int py1,
+    int y0,
+    int y1,
+    int gridCols,
+    int gridRows,
+    const float* dxGrids,
+    const float* dyGrids,
     int32_t* out
 ) {
+    const int ph = py1 - py0;
+    const int outRows = y1 - y0;
+    const int hrW = w * 2;
+    const int hrH = ph * 2;
     const int nPix = w * ph;
-    std::vector<float> yBuf(nPix);
-    std::vector<float> cbBuf(nPix);
-    std::vector<float> crBuf(nPix);
-    std::vector<float> tmpY(nPix);
+    const int hrPix = hrW * hrH;
+    const int gridN = gridCols * gridRows;
 
-    const int32_t* ref = frames[0];
+    // Extract reference strip (frame 0) luma + chroma and local luma gradient for edge-aware deghosting.
+    std::vector<float> refY(static_cast<size_t>(nPix));
+    std::vector<float> cbSum(static_cast<size_t>(nPix));
+    std::vector<float> crSum(static_cast<size_t>(nPix));
+    std::vector<float> cW(static_cast<size_t>(nPix), 2.0f);
+
+    const int32_t* refRaw = frames[0];
+    const int refOff = (py0 - s0Arr[0]) * w;
     for (int i = 0; i < nPix; ++i) {
-        const uint32_t c0 = static_cast<uint32_t>(ref[i]);
-        const int r0 = static_cast<int>((c0 >> 16) & 255u);
-        const int g0 = static_cast<int>((c0 >> 8) & 255u);
-        const int b0 = static_cast<int>(c0 & 255u);
-        float sr = static_cast<float>(r0) * 2.0f;
-        float sg = static_cast<float>(g0) * 2.0f;
-        float sb = static_cast<float>(b0) * 2.0f;
-        float ws = 2.0f;
-        for (int k = 1; k < m; ++k) {
-            const uint32_t ck = static_cast<uint32_t>(frames[k][i]);
-            const int rk = static_cast<int>((ck >> 16) & 255u);
-            const int gk = static_cast<int>((ck >> 8) & 255u);
-            const int bk = static_cast<int>(ck & 255u);
-            const int d = std::max(std::abs(rk - r0), std::max(std::abs(gk - g0), std::abs(bk - b0)));
-            const float wt = weights[d] * frameW[k];
-            if (wt > 0.0f) {
-                sr += static_cast<float>(rk) * wt;
-                sg += static_cast<float>(gk) * wt;
-                sb += static_cast<float>(bk) * wt;
-                ws += wt;
-            }
-        }
-        const float invWs = 1.0f / ws;
-        const float r = sr * invWs;
-        const float g = sg * invWs;
-        const float b = sb * invWs;
+        const uint32_t c = static_cast<uint32_t>(refRaw[refOff + i]);
+        const float r = static_cast<float>((c >> 16) & 255u);
+        const float g = static_cast<float>((c >> 8) & 255u);
+        const float b = static_cast<float>(c & 255u);
         const float yv = 0.299f * r + 0.587f * g + 0.114f * b;
-        yBuf[i] = yv;
-        cbBuf[i] = (b - yv) * 0.564f;
-        crBuf[i] = (r - yv) * 0.713f;
+        refY[i] = yv;
+        cbSum[i] = (b - yv) * (0.564f * 2.0f);
+        crSum[i] = (r - yv) * (0.713f * 2.0f);
     }
 
-    float* curY = yBuf.data();
-    float* nextY = tmpY.data();
-    constexpr int passRad[2] = {1, 2};
-    constexpr float passGain[2] = {0.50f, 0.85f};
-    constexpr float passClamp[2] = {18.0f, 28.0f};
-    constexpr float passThresh[2] = {1.5f, 2.0f};
-    for (int pass = 0; pass < 2; ++pass) {
-        const int rad = passRad[pass];
-        const float gain = passGain[pass];
-        const float lim = passClamp[pass];
-        const float thresh = passThresh[pass];
-        for (int y = 0; y < ph; ++y) {
-            const int ym = std::max(0, y - rad) * w;
-            const int yc = y * w;
-            const int yp = std::min(ph - 1, y + rad) * w;
-            for (int x = 0; x < w; ++x) {
-                const int xm = std::max(0, x - rad);
-                const int xp = std::min(w - 1, x + rad);
-                const int idx = yc + x;
-                const float c = curY[idx];
-                const float blur = (4.0f * c + curY[yc + xm] + curY[yc + xp] + curY[ym + x] + curY[yp + x]) * 0.125f;
-                const float diff = c - blur;
-                const float boost = (std::fabs(diff) > thresh) ? clampFloat(diff * gain, -lim, lim) : 0.0f;
-                nextY[idx] = clampFloat(c + boost, 0.0f, 255.0f);
+    std::vector<float> refGrad(static_cast<size_t>(nPix), 0.0f);
+    for (int y = 0; y < ph; ++y) {
+        const int row = y * w;
+        const int rowN = std::min(ph - 1, y + 1) * w;
+        for (int x = 0; x < w; ++x) {
+            const int xn = std::min(w - 1, x + 1);
+            const float gx = std::fabs(refY[row + xn] - refY[row + x]);
+            const float gy = std::fabs(refY[rowN + x] - refY[row + x]);
+            refGrad[row + x] = std::max(gx, gy);
+        }
+    }
+
+    // 2x HR luma accumulators and compact valid-sample cache for fast IBP passes.
+    std::vector<float> hrSum(static_cast<size_t>(hrPix), 0.0f);
+    std::vector<float> hrWt(static_cast<size_t>(hrPix), 0.0f);
+
+    struct CachedSample {
+        uint32_t hrIdx;  // y0i * hrW + x0i (top-left of 2x2 HR cell)
+        uint8_t wx;      // 0..255 fractional X weight
+        uint8_t wy;      // 0..255 fractional Y weight
+        uint8_t yVal;    // observed luma 0..255
+        uint8_t wEff;    // robustness * frameW scaled 1..255
+    };
+    std::vector<CachedSample> shiftedSamples;
+    if (m > 1) shiftedSamples.reserve(static_cast<size_t>(m - 1) * static_cast<size_t>(nPix));
+
+    // Pass 1A: Fast exact 2x2 splat for reference frame (k = 0) at (2*x + 0.5, 2*y + 0.5) -> w = 0.25 * fw0.
+    const float fw0 = std::max(0.5f, frameW[0]);
+    const float w0Corner = 0.25f * fw0;
+    for (int y = 0; y < ph; ++y) {
+        const float* rRow = refY.data() + static_cast<size_t>(y) * w;
+        float* s0 = hrSum.data() + static_cast<size_t>(y * 2) * hrW;
+        float* s1 = s0 + hrW;
+        float* wt0 = hrWt.data() + static_cast<size_t>(y * 2) * hrW;
+        float* wt1 = wt0 + hrW;
+        for (int x = 0; x < w; ++x) {
+            const float vw = rRow[x] * w0Corner;
+            const int hx = x * 2;
+            s0[hx]     += vw; wt0[hx]     += w0Corner;
+            s0[hx + 1] += vw; wt0[hx + 1] += w0Corner;
+            s1[hx]     += vw; wt1[hx]     += w0Corner;
+            s1[hx + 1] += vw; wt1[hx + 1] += w0Corner;
+        }
+    }
+
+    // Pass 1B: Direct unwarped 2x2 bilinear splat for shifted frames (k = 1..m-1) with edge-aware deghosting.
+    const float maxColF = static_cast<float>(gridCols - 1);
+    const float maxRowF = static_cast<float>(gridRows - 1);
+    const float maxW1 = static_cast<float>(w - 1) - 1e-3f;
+    const float maxPh1 = static_cast<float>(ph - 1) - 1e-3f;
+    const float maxHrX = static_cast<float>(hrW - 1) - 1e-3f;
+    const float maxHrY = static_cast<float>(hrH - 1) - 1e-3f;
+    std::vector<int> xi0(static_cast<size_t>(w));
+    std::vector<int> xi1(static_cast<size_t>(w));
+    std::vector<float> xt(static_cast<size_t>(w));
+    std::vector<float> rowDx(static_cast<size_t>(gridCols));
+    std::vector<float> rowDy(static_cast<size_t>(gridCols));
+
+    for (int k = 1; k < m; ++k) {
+        const int fS0 = s0Arr[k];
+        const int fS1 = s1Arr[k];
+        const int fRows = fS1 - fS0;
+        if (fRows <= 0) continue;
+
+        const float* fdx = dxGrids + static_cast<size_t>(k) * gridN;
+        const float* fdy = dyGrids + static_cast<size_t>(k) * gridN;
+        float sumGx = 0.0f, sumGy = 0.0f;
+        for (int t = 0; t < gridN; ++t) { sumGx += fdx[t]; sumGy += fdy[t]; }
+        const float gx = sumGx / static_cast<float>(gridN);
+        const float gy = sumGy / static_cast<float>(gridN);
+
+        for (int x = 0; x < w; ++x) {
+            const float u = clampFloat((static_cast<float>(x) - gx + 0.5f) * static_cast<float>(gridCols) / static_cast<float>(w) - 0.5f, 0.0f, maxColF);
+            const int i0 = static_cast<int>(std::floor(u));
+            xi0[x] = i0;
+            xi1[x] = std::min(i0 + 1, gridCols - 1);
+            xt[x] = u - static_cast<float>(i0);
+        }
+
+        const int32_t* rawK = frames[k];
+        const float fwk = frameW[k];
+
+        for (int r = 0; r < fRows; ++r) {
+            const int sy = fS0 + r;
+            const float v = clampFloat((static_cast<float>(sy) - gy + 0.5f) * static_cast<float>(gridRows) / static_cast<float>(h) - 0.5f, 0.0f, maxRowF);
+            const int yi0 = static_cast<int>(std::floor(v));
+            const int yi1 = std::min(yi0 + 1, gridRows - 1);
+            const float ty = v - static_cast<float>(yi0);
+            const float omtY = 1.0f - ty;
+            const int gr0 = yi0 * gridCols;
+            const int gr1 = yi1 * gridCols;
+            for (int c = 0; c < gridCols; ++c) {
+                rowDx[c] = fdx[gr0 + c] * omtY + fdx[gr1 + c] * ty;
+                rowDy[c] = fdy[gr0 + c] * omtY + fdy[gr1 + c] * ty;
+            }
+
+            const int32_t* srcRow = rawK + static_cast<size_t>(r) * w;
+            const float syF = static_cast<float>(sy);
+
+            for (int sx = 0; sx < w; ++sx) {
+                const int a = xi0[sx];
+                const int b = xi1[sx];
+                const float tx = xt[sx];
+                const float dxf = rowDx[a] + (rowDx[b] - rowDx[a]) * tx;
+                const float dyf = rowDy[a] + (rowDy[b] - rowDy[a]) * tx;
+
+                const float rx = static_cast<float>(sx) - dxf;
+                const float lry = (syF - dyf) - static_cast<float>(py0);
+                if (rx < 0.0f || rx > maxW1 || lry < 0.0f || lry > maxPh1) continue;
+
+                const uint32_t ck = static_cast<uint32_t>(srcRow[sx]);
+                const float rk = static_cast<float>((ck >> 16) & 255u);
+                const float gk = static_cast<float>((ck >> 8) & 255u);
+                const float bk = static_cast<float>(ck & 255u);
+                const float yk = 0.299f * rk + 0.587f * gk + 0.114f * bk;
+
+                // Bilinear reference lookup + 2x2-max gradient tolerance (preserves sharp 1-px subpixel edges).
+                const int ix0 = static_cast<int>(rx);
+                const int iy0 = static_cast<int>(lry);
+                const int ix1 = std::min(w - 1, ix0 + 1);
+                const int iy1 = std::min(ph - 1, iy0 + 1);
+                const float fx = rx - static_cast<float>(ix0);
+                const float fy = lry - static_cast<float>(iy0);
+                const float omx = 1.0f - fx;
+                const float omy = 1.0f - fy;
+                const int row0 = iy0 * w;
+                const int row1 = iy1 * w;
+                const float refInterp =
+                    refY[row0 + ix0] * (omx * omy) + refY[row0 + ix1] * (fx * omy) +
+                    refY[row1 + ix0] * (omx * fy)  + refY[row1 + ix1] * (fx * fy);
+
+                const float gLoc = std::max(
+                    std::max(refGrad[row0 + ix0], refGrad[row0 + ix1]),
+                    std::max(refGrad[row1 + ix0], refGrad[row1 + ix1])
+                );
+                const float tol = 16.0f + 0.55f * gLoc;
+                const float diff = std::fabs(yk - refInterp);
+                float rob = 0.0f;
+                if (diff <= tol) {
+                    rob = 1.0f;
+                } else if (diff < tol * 2.5f) {
+                    const float u = (diff - tol) / (tol * 1.5f);
+                    const float s = 1.0f - u * u;
+                    rob = s * s;
+                }
+                const float wEff = rob * fwk;
+                if (wEff <= 0.004f) continue;
+
+                // Direct 2x2 bilinear scatter onto 2x HR luma grid
+                const float hx = clampFloat(rx * 2.0f + 0.5f, 0.0f, maxHrX);
+                const float hy = clampFloat(lry * 2.0f + 0.5f, 0.0f, maxHrY);
+                const int x0i = static_cast<int>(hx);
+                const int y0i = static_cast<int>(hy);
+                const float wx = hx - static_cast<float>(x0i);
+                const float wy = hy - static_cast<float>(y0i);
+                const float omhx = 1.0f - wx;
+                const float omhy = 1.0f - wy;
+                const size_t hr0 = static_cast<size_t>(y0i) * hrW + x0i;
+                const size_t hr1 = hr0 + hrW;
+                const float w00 = wEff * omhx * omhy;
+                const float w10 = wEff * wx * omhy;
+                const float w01 = wEff * omhx * wy;
+                const float w11 = wEff * wx * wy;
+                hrSum[hr0]     += yk * w00; hrWt[hr0]     += w00;
+                hrSum[hr0 + 1] += yk * w10; hrWt[hr0 + 1] += w10;
+                hrSum[hr1]     += yk * w01; hrWt[hr1]     += w01;
+                hrSum[hr1 + 1] += yk * w11; hrWt[hr1 + 1] += w11;
+
+                shiftedSamples.push_back(CachedSample{
+                    static_cast<uint32_t>(hr0),
+                    static_cast<uint8_t>(clampInt(static_cast<int>(wx * 255.0f + 0.5f), 0, 255)),
+                    static_cast<uint8_t>(clampInt(static_cast<int>(wy * 255.0f + 0.5f), 0, 255)),
+                    static_cast<uint8_t>(clampInt(static_cast<int>(yk + 0.5f), 0, 255)),
+                    static_cast<uint8_t>(clampInt(static_cast<int>(wEff * 255.0f + 0.5f), 1, 255)),
+                });
+
+                // Accumulate chroma on 1x grid at nearest aligned pixel.
+                const int ncx = clampInt(static_cast<int>(rx + 0.5f), 0, w - 1);
+                const int ncy = clampInt(static_cast<int>(lry + 0.5f), 0, ph - 1);
+                const int ci = ncy * w + ncx;
+                cbSum[ci] += (bk - yk) * 0.564f * wEff;
+                crSum[ci] += (rk - yk) * 0.713f * wEff;
+                cW[ci] += wEff;
             }
         }
-        std::swap(curY, nextY);
     }
 
-    // After two swaps curY points back to yBuf.data(), matching hdrmerge.kt.
+    // Normalize initial 2x HR luma grid (hrSum becomes hrY in-place).
+    for (int i = 0; i < hrPix; ++i) {
+        hrSum[i] = (hrWt[i] > 1e-6f) ? (hrSum[i] / hrWt[i]) : 0.0f;
+    }
+
+    // Measure subpixel phase diversity across shifted frames (0 = integer/tripod, 0.5 = half-pixel handheld).
+    float maxSubpx = 0.0f;
+    for (int k = 1; k < m; ++k) {
+        const float* fdx = dxGrids + static_cast<size_t>(k) * gridN;
+        const float* fdy = dyGrids + static_cast<size_t>(k) * gridN;
+        for (int t = 0; t < gridN; ++t) {
+            const float fx = std::fabs(fdx[t] - std::round(fdx[t]));
+            const float fy = std::fabs(fdy[t] - std::round(fdy[t]));
+            if (fx > maxSubpx) maxSubpx = fx;
+            if (fy > maxSubpx) maxSubpx = fy;
+        }
+    }
+    const float subpxAlpha = smoothstepF(0.08f, 0.30f, maxSubpx);
+
+    // Pass 2: 2 fast iterations of Iterative Back-Projection (IBP) on the 2x HR luma grid.
+    // Reuses total splat weights hrWt as the fixed denominator and cores the averaged multi-frame update
+    // so agreeing frames always damp noisy outliers while true subpixel edges converge cleanly.
+    std::vector<float> hrSim(static_cast<size_t>(hrPix));
+    std::vector<float> errSum(static_cast<size_t>(hrPix));
+    const float ibpStep = 0.72f + 0.16f * subpxAlpha;
+    const float updCore = 3.2f;
+    constexpr float kInv255 = 1.0f / 255.0f;
+
+    for (int iter = 0; iter < 2; ++iter) {
+        // Use errSum temporarily as separable blur scratch buffer, then zero it.
+        blurHrBinomial(hrSum.data(), errSum.data(), hrSim.data(), hrW, hrH);
+        std::fill(errSum.begin(), errSum.end(), 0.0f);
+
+        // Reference frame back-projection: exact 2x2 cell average at (2*x, 2*y) — zero coordinate math!
+        for (int y = 0; y < ph; ++y) {
+            const float* rRow = refY.data() + static_cast<size_t>(y) * w;
+            const size_t hrRow0 = static_cast<size_t>(y * 2) * hrW;
+            const size_t hrRow1 = hrRow0 + hrW;
+            const float* sim0 = hrSim.data() + hrRow0;
+            const float* sim1 = hrSim.data() + hrRow1;
+            float* es0 = errSum.data() + hrRow0;
+            float* es1 = errSum.data() + hrRow1;
+            for (int x = 0; x < w; ++x) {
+                const int hx = x * 2;
+                const float simV = 0.25f * (sim0[hx] + sim0[hx + 1] + sim1[hx] + sim1[hx + 1]);
+                const float rw = clampFloat(rRow[x] - simV, -32.0f, 32.0f) * w0Corner;
+                es0[hx]     += rw;
+                es0[hx + 1] += rw;
+                es1[hx]     += rw;
+                es1[hx + 1] += rw;
+            }
+        }
+
+        // Shifted frames back-projection over flat cached samples (zero grid/floor/clamp math!)
+        const float* simPtr = hrSim.data();
+        float* esPtr = errSum.data();
+        for (const CachedSample& cs : shiftedSamples) {
+            const size_t hr0 = cs.hrIdx;
+            const size_t hr1 = hr0 + hrW;
+            const float wx = static_cast<float>(cs.wx) * kInv255;
+            const float wy = static_cast<float>(cs.wy) * kInv255;
+            const float omx = 1.0f - wx;
+            const float omy = 1.0f - wy;
+            const float c00 = omx * omy;
+            const float c10 = wx * omy;
+            const float c01 = omx * wy;
+            const float c11 = wx * wy;
+            const float simV = simPtr[hr0] * c00 + simPtr[hr0 + 1] * c10 + simPtr[hr1] * c01 + simPtr[hr1 + 1] * c11;
+            const float res = clampFloat(static_cast<float>(cs.yVal) - simV, -32.0f, 32.0f);
+            const float rw = res * (static_cast<float>(cs.wEff) * kInv255);
+            esPtr[hr0]     += rw * c00;
+            esPtr[hr0 + 1] += rw * c10;
+            esPtr[hr1]     += rw * c01;
+            esPtr[hr1 + 1] += rw * c11;
+        }
+
+        for (int i = 0; i < hrPix; ++i) {
+            const float wTot = hrWt[i];
+            if (wTot > 1e-4f) {
+                const float denom = std::max(wTot, 0.25f);
+                const float u = errSum[i] / denom;
+                const float au = std::fabs(u);
+                if (au > updCore) {
+                    const float cored = (u > 0.0f) ? (au - updCore) : -(au - updCore);
+                    hrSum[i] = clampFloat(hrSum[i] + ibpStep * cored, 0.0f, 255.0f);
+                }
+            }
+        }
+    }
+
+    // Pass 3: Phase-adaptive centered 4-tap downsample [-cE, 0.5+cE, 0.5+cE, -cE] of 2x HR luma -> 1x strip:
+    //  - Exact 2x2 box (cE=0) on zero-shift tripod stacks (zero overshoot on 2x2 constant cells).
+    //  - Crisp 4-tap Lanczos-like resample (cE=0.055) when subpixel phase diversity populates the 2x HR grid.
+    const float cEdge = 0.055f * subpxAlpha;
+    const float cMid = 0.5f + cEdge;
+    const int yOffset = y0 - py0;
+    const int yNeed0 = std::max(0, yOffset - 2);
+    const int yNeed1 = std::min(ph, yOffset + outRows + 2);
+    const int hyNeed0 = std::max(0, yNeed0 * 2 - 1);
+    const int hyNeed1 = std::min(hrH, yNeed1 * 2 + 1);
+
+    std::vector<float> yHoriz(static_cast<size_t>(w) * hrH);
+    for (int hy = hyNeed0; hy < hyNeed1; ++hy) {
+        const float* s = hrSum.data() + static_cast<size_t>(hy) * hrW;
+        float* d = yHoriz.data() + static_cast<size_t>(hy) * w;
+        for (int x = 0; x < w; ++x) {
+            const int i1 = x * 2;
+            const int i0 = std::max(0, i1 - 1);
+            const int i2 = i1 + 1;
+            const int i3 = std::min(hrW - 1, i1 + 2);
+            d[x] = cMid * (s[i1] + s[i2]) - cEdge * (s[i0] + s[i3]);
+        }
+    }
+
+    std::vector<float> yOut(static_cast<size_t>(nPix), 0.0f);
+    for (int y = yNeed0; y < yNeed1; ++y) {
+        const int r1 = y * 2;
+        const int r0 = std::max(0, r1 - 1);
+        const int r2 = r1 + 1;
+        const int r3 = std::min(hrH - 1, r1 + 2);
+        const float* s0 = yHoriz.data() + static_cast<size_t>(r0) * w;
+        const float* s1 = yHoriz.data() + static_cast<size_t>(r1) * w;
+        const float* s2 = yHoriz.data() + static_cast<size_t>(r2) * w;
+        const float* s3 = yHoriz.data() + static_cast<size_t>(r3) * w;
+        float* d = yOut.data() + static_cast<size_t>(y) * w;
+        for (int x = 0; x < w; ++x) {
+            d[x] = clampFloat(cMid * (s1[x] + s2[x]) - cEdge * (s0[x] + s3[x]), 0.0f, 255.0f);
+        }
+    }
+
+    // Normalize 1x chroma accumulators in-place.
+    for (int i = 0; i < nPix; ++i) {
+        const float invW = 1.0f / cW[i];
+        cbSum[i] *= invW;
+        crSum[i] *= invW;
+    }
+
+    // Pack output rows y0..y1 with edge-guided chroma denoise (reduces zoomed shadow color noise).
     for (int r = 0; r < outRows; ++r) {
         const int ly = yOffset + r;
-        const int ym4 = std::max(0, ly - 4) * w;
-        const int yc = ly * w;
-        const int yp4 = std::min(ph - 1, ly + 4) * w;
         const int ym2 = std::max(0, ly - 2) * w;
+        const int yc = ly * w;
         const int yp2 = std::min(ph - 1, ly + 2) * w;
-        int32_t* dstRow = out + r * w;
+        int32_t* dstRow = out + static_cast<size_t>(r) * w;
         for (int x = 0; x < w; ++x) {
             const int i = yc + x;
-            const int xm4 = std::max(0, x - 4);
-            const int xp4 = std::min(w - 1, x + 4);
             const int xm2 = std::max(0, x - 2);
             const int xp2 = std::min(w - 1, x + 2);
+            const float yFinal = yOut[i];
 
-            const float yNow = curY[i];
-            const float yWide = (2.0f * yNow + curY[yc + xm4] + curY[yc + xp4] + curY[ym4 + x] + curY[yp4 + x]) / 6.0f;
-            const float dWide = yNow - yWide;
-            const float yFinal = clampFloat(
-                yNow + ((std::fabs(dWide) > 3.5f) ? clampFloat(dWide * 0.22f, -14.0f, 14.0f) : 0.0f),
-                0.0f,
-                255.0f
-            );
-
-            const float yRef = curY[i];
-            float sCb = cbBuf[i] * 2.0f;
-            float sCr = crBuf[i] * 2.0f;
+            float sCb = cbSum[i] * 2.0f;
+            float sCr = crSum[i] * 2.0f;
             float cw = 2.0f;
             const int n1 = yc + xm2;
-            if (std::fabs(curY[n1] - yRef) < 18.0f) { sCb += cbBuf[n1]; sCr += crBuf[n1]; cw += 1.0f; }
+            if (std::fabs(yOut[n1] - yFinal) < 18.0f) { sCb += cbSum[n1]; sCr += crSum[n1]; cw += 1.0f; }
             const int n2 = yc + xp2;
-            if (std::fabs(curY[n2] - yRef) < 18.0f) { sCb += cbBuf[n2]; sCr += crBuf[n2]; cw += 1.0f; }
+            if (std::fabs(yOut[n2] - yFinal) < 18.0f) { sCb += cbSum[n2]; sCr += crSum[n2]; cw += 1.0f; }
             const int n3 = ym2 + x;
-            if (std::fabs(curY[n3] - yRef) < 18.0f) { sCb += cbBuf[n3]; sCr += crBuf[n3]; cw += 1.0f; }
+            if (std::fabs(yOut[n3] - yFinal) < 18.0f) { sCb += cbSum[n3]; sCr += crSum[n3]; cw += 1.0f; }
             const int n4 = yp2 + x;
-            if (std::fabs(curY[n4] - yRef) < 18.0f) { sCb += cbBuf[n4]; sCr += crBuf[n4]; cw += 1.0f; }
+            if (std::fabs(yOut[n4] - yFinal) < 18.0f) { sCb += cbSum[n4]; sCr += crSum[n4]; cw += 1.0f; }
             const float cb = sCb / cw;
             const float cr = sCr / cw;
 
@@ -579,7 +900,6 @@ void superResStripImpl(
         }
     }
 }
-
 }  // namespace
 
 extern "C" JNIEXPORT void JNICALL
@@ -715,53 +1035,85 @@ Java_app_steady_NativeCore_nativeSuperResStrip(
     JNIEnv* env,
     jobject /* thiz */,
     jobjectArray framesArr,
+    jintArray s0Arr,
+    jintArray s1Arr,
     jfloatArray frameW,
     jint w,
-    jint ph,
-    jint yOffset,
-    jint outRows,
-    jfloatArray weights,
+    jint h,
+    jint py0,
+    jint py1,
+    jint y0,
+    jint y1,
+    jint gridCols,
+    jint gridRows,
+    jfloatArray dxGrids,
+    jfloatArray dyGrids,
     jintArray out
 ) {
-    if (framesArr == nullptr || frameW == nullptr || weights == nullptr || out == nullptr) return;
-    if (w <= 0 || ph <= 0 || outRows <= 0 || yOffset < 0 || yOffset + outRows > ph) return;
+    if (framesArr == nullptr || s0Arr == nullptr || s1Arr == nullptr || frameW == nullptr ||
+        dxGrids == nullptr || dyGrids == nullptr || out == nullptr) {
+        return;
+    }
+    if (w <= 0 || h <= 0 || py1 <= py0 || y1 <= y0 || y0 < py0 || y1 > py1 || gridCols <= 0 || gridRows <= 0) return;
     const jsize m = env->GetArrayLength(framesArr);
-    const jsize nPix = w * ph;
-    if (m <= 0 || env->GetArrayLength(frameW) < m || env->GetArrayLength(weights) < 256 ||
-        env->GetArrayLength(out) < w * outRows) {
+    const jsize gridN = gridCols * gridRows;
+    if (m <= 0 || env->GetArrayLength(s0Arr) < m || env->GetArrayLength(s1Arr) < m ||
+        env->GetArrayLength(frameW) < m || env->GetArrayLength(dxGrids) < m * gridN ||
+        env->GetArrayLength(dyGrids) < m * gridN || env->GetArrayLength(out) < w * (y1 - y0)) {
+        return;
+    }
+
+    jint* s0Ptr = env->GetIntArrayElements(s0Arr, nullptr);
+    jint* s1Ptr = s0Ptr != nullptr ? env->GetIntArrayElements(s1Arr, nullptr) : nullptr;
+    if (s0Ptr == nullptr || s1Ptr == nullptr) {
+        if (s1Ptr != nullptr) env->ReleaseIntArrayElements(s1Arr, s1Ptr, JNI_ABORT);
+        if (s0Ptr != nullptr) env->ReleaseIntArrayElements(s0Arr, s0Ptr, JNI_ABORT);
         return;
     }
 
     std::vector<jintArray> handles(static_cast<size_t>(m), nullptr);
-    for (jsize k = 0; k < m; ++k) {
+    bool ok = (s0Ptr[0] <= py0 && s1Ptr[0] >= py1);
+    for (jsize k = 0; ok && k < m; ++k) {
         handles[k] = static_cast<jintArray>(env->GetObjectArrayElement(framesArr, k));
-        if (handles[k] == nullptr || env->GetArrayLength(handles[k]) < nPix) return;
+        const jint fRows = s1Ptr[k] - s0Ptr[k];
+        if (handles[k] == nullptr || fRows <= 0 || env->GetArrayLength(handles[k]) < w * fRows) {
+            ok = false;
+        }
     }
 
     std::vector<jint*> ptrs(static_cast<size_t>(m), nullptr);
-    bool ok = true;
-    for (jsize k = 0; k < m; ++k) {
+    for (jsize k = 0; ok && k < m; ++k) {
         ptrs[k] = env->GetIntArrayElements(handles[k], nullptr);
-        if (ptrs[k] == nullptr) { ok = false; break; }
+        if (ptrs[k] == nullptr) ok = false;
     }
     jfloat* fwPtr = ok ? env->GetFloatArrayElements(frameW, nullptr) : nullptr;
-    jfloat* wPtr = (ok && fwPtr != nullptr) ? env->GetFloatArrayElements(weights, nullptr) : nullptr;
-    jint* outPtr = (ok && wPtr != nullptr) ? env->GetIntArrayElements(out, nullptr) : nullptr;
+    jfloat* dxPtr = (ok && fwPtr != nullptr) ? env->GetFloatArrayElements(dxGrids, nullptr) : nullptr;
+    jfloat* dyPtr = (ok && dxPtr != nullptr) ? env->GetFloatArrayElements(dyGrids, nullptr) : nullptr;
+    jint* outPtr = (ok && dyPtr != nullptr) ? env->GetIntArrayElements(out, nullptr) : nullptr;
 
-    if (ok && fwPtr != nullptr && wPtr != nullptr && outPtr != nullptr) {
+    if (ok && fwPtr != nullptr && dxPtr != nullptr && dyPtr != nullptr && outPtr != nullptr) {
         std::vector<const int32_t*> rawFrames(static_cast<size_t>(m));
         for (jsize k = 0; k < m; ++k) rawFrames[k] = reinterpret_cast<const int32_t*>(ptrs[k]);
         superResStripImpl(
-            rawFrames.data(), fwPtr, static_cast<int>(m),
-            w, ph, yOffset, outRows,
-            wPtr, reinterpret_cast<int32_t*>(outPtr)
+            rawFrames.data(),
+            reinterpret_cast<const int32_t*>(s0Ptr),
+            reinterpret_cast<const int32_t*>(s1Ptr),
+            fwPtr,
+            static_cast<int>(m),
+            w, h, py0, py1, y0, y1,
+            gridCols, gridRows,
+            dxPtr, dyPtr,
+            reinterpret_cast<int32_t*>(outPtr)
         );
     }
 
     if (outPtr != nullptr) env->ReleaseIntArrayElements(out, outPtr, 0);
-    if (wPtr != nullptr) env->ReleaseFloatArrayElements(weights, wPtr, JNI_ABORT);
+    if (dyPtr != nullptr) env->ReleaseFloatArrayElements(dyGrids, dyPtr, JNI_ABORT);
+    if (dxPtr != nullptr) env->ReleaseFloatArrayElements(dxGrids, dxPtr, JNI_ABORT);
     if (fwPtr != nullptr) env->ReleaseFloatArrayElements(frameW, fwPtr, JNI_ABORT);
     for (jsize k = m - 1; k >= 0; --k) {
         if (ptrs[k] != nullptr) env->ReleaseIntArrayElements(handles[k], ptrs[k], JNI_ABORT);
     }
+    env->ReleaseIntArrayElements(s1Arr, s1Ptr, JNI_ABORT);
+    env->ReleaseIntArrayElements(s0Arr, s0Ptr, JNI_ABORT);
 }
