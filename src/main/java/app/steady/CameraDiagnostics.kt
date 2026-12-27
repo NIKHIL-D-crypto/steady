@@ -4,19 +4,35 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
 import android.hardware.Sensor
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.camera2.params.StreamConfigurationMap
+import android.media.ImageReader
 import android.os.Build
+import android.util.Size
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.ImageCapture
+import java.lang.reflect.InvocationTargetException
+import java.util.Locale
+import java.util.concurrent.Executor
 
-// Read-only Camera2, sensor, GLES/Vulkan, native, and GPU compute diagnostics for the INFO overlay.
+// Read-only Camera2, RAW video stream, depth, sensor, GLES/Vulkan, native, and GPU compute diagnostics for INFO.
 internal object CameraDiagnostics {
+    @Volatile
+    private var cachedSessionKey: String? = null
+
+    @Volatile
+    private var cachedSessionReport: String? = null
+
     @OptIn(ExperimentalCamera2Interop::class)
     fun boundCameraId(camera: Camera?): String? =
         camera?.let { runCatching { Camera2CameraInfo.from(it.cameraInfo).cameraId }.getOrNull() }
@@ -58,6 +74,162 @@ internal object CameraDiagnostics {
         "GPU: GLES=$gles, Vulkan=$vkStr"
     } catch (e: Exception) {
         "GPU: unreadable (${e.message})"
+    }
+
+    private fun formatStreamSizes(
+        map: StreamConfigurationMap?,
+        format: Int,
+        bytesPerPixel: Double,
+        limit: Int = 3,
+    ): String {
+        val sizes = map?.getOutputSizes(format)
+            ?.sortedByDescending { it.width.toLong() * it.height }
+            ?: return "-"
+        if (sizes.isEmpty()) return "-"
+        return sizes.take(limit).joinToString(",") { sz ->
+            val minDurNs = runCatching { map.getOutputMinFrameDuration(format, sz) }.getOrDefault(0L)
+            val stallNs = runCatching { map.getOutputStallDuration(format, sz) }.getOrDefault(0L)
+            val fpsStr = if (minDurNs > 0L) {
+                val fps = 1_000_000_000.0 / minDurNs.toDouble()
+                if (fps >= 10.0) String.format(Locale.US, "%.0ffps", fps)
+                else String.format(Locale.US, "%.1ffps", fps)
+            } else "?fps"
+            val stallMs = stallNs / 1_000_000L
+            val mb = (sz.width.toDouble() * sz.height.toDouble() * bytesPerPixel) / 1_000_000.0
+            String.format(Locale.US, "%dx%d(%s,st=%dms,%.1fMB)", sz.width, sz.height, fpsStr, stallMs, mb)
+        }
+    }
+
+    private fun pickPreviewSize(map: StreamConfigurationMap?): Size? {
+        val sizes = map?.getOutputSizes(SurfaceTexture::class.java) ?: return null
+        if (sizes.isEmpty()) return null
+        sizes.firstOrNull { it.width == 1920 && it.height == 1080 }?.let { return it }
+        val upTo1080 = sizes.filter { it.width <= 1920 && it.height <= 1080 }
+        return upTo1080.maxByOrNull { it.width.toLong() * it.height }
+            ?: sizes.minByOrNull { it.width.toLong() * it.height }
+    }
+
+    // Uses Android 15+ CameraDeviceSetup via reflection so CameraX does not need to be unbound
+    // and builds stay compatible with compileSdk 34, 35, and 36.
+    private fun probeRawSessionSupport(
+        cm: CameraManager,
+        cameraId: String,
+        map: StreamConfigurationMap?,
+    ): String {
+        if (Build.VERSION.SDK_INT < 35) return "RAW Session: n/a (API ${Build.VERSION.SDK_INT} < 35)"
+        val previewSize = pickPreviewSize(map) ?: return "RAW Session: no preview size"
+        val key = "$cameraId:${previewSize.width}x${previewSize.height}"
+        if (cachedSessionKey == key) cachedSessionReport?.let { return it }
+
+        val report = try {
+            val isSuppMethod = cm.javaClass.getMethod("isCameraDeviceSetupSupported", String::class.java)
+            val supported = (isSuppMethod.invoke(cm, cameraId) as? Boolean) ?: false
+            if (!supported) {
+                "RAW Session (prev=${previewSize.width}x${previewSize.height}): setup=unsupported"
+            } else {
+                val getSetupMethod = cm.javaClass.getMethod("getCameraDeviceSetup", String::class.java)
+                val setup = getSetupMethod.invoke(cm, cameraId)
+                    ?: return "RAW Session: setup=null"
+                val checkMethod = setup.javaClass.getMethod(
+                    "isSessionConfigurationSupported",
+                    SessionConfiguration::class.java,
+                )
+                val directExec = Executor { it.run() }
+                val dummyCb = object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {}
+                    override fun onConfigureFailed(session: CameraCaptureSession) {}
+                }
+
+                fun testCombo(fmt: Int, rawSize: Size): String {
+                    var reader: ImageReader? = null
+                    return try {
+                        reader = ImageReader.newInstance(rawSize.width, rawSize.height, fmt, 1)
+                        val outputs = listOf(
+                            OutputConfiguration(previewSize, SurfaceTexture::class.java),
+                            OutputConfiguration(reader.surface),
+                        )
+                        val cfg = SessionConfiguration(
+                            SessionConfiguration.SESSION_REGULAR,
+                            outputs,
+                            directExec,
+                            dummyCb,
+                        )
+                        val ok = (checkMethod.invoke(setup, cfg) as? Boolean) ?: false
+                        if (ok) "yes" else "no"
+                    } catch (e: InvocationTargetException) {
+                        "err(${e.targetException?.javaClass?.simpleName ?: "invoke"})"
+                    } catch (e: Throwable) {
+                        "err(${e.javaClass.simpleName})"
+                    } finally {
+                        runCatching { reader?.close() }
+                    }
+                }
+
+                val checks = ArrayList<String>(4)
+                val raw16Sizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)
+                    ?.sortedByDescending { it.width.toLong() * it.height }
+                    .orEmpty()
+                if (raw16Sizes.isNotEmpty()) {
+                    val maxS = raw16Sizes.first()
+                    checks.add("prev+RAW16=${testCombo(ImageFormat.RAW_SENSOR, maxS)}")
+                    val minS = raw16Sizes.last()
+                    if (minS != maxS) {
+                        checks.add("prev+RAW16(${minS.width}x${minS.height})=${testCombo(ImageFormat.RAW_SENSOR, minS)}")
+                    }
+                }
+                val raw10Max = map?.getOutputSizes(ImageFormat.RAW10)
+                    ?.maxByOrNull { it.width.toLong() * it.height }
+                if (raw10Max != null) {
+                    checks.add("prev+RAW10=${testCombo(ImageFormat.RAW10, raw10Max)}")
+                }
+                val raw12Max = map?.getOutputSizes(ImageFormat.RAW12)
+                    ?.maxByOrNull { it.width.toLong() * it.height }
+                if (raw12Max != null) {
+                    checks.add("prev+RAW12=${testCombo(ImageFormat.RAW12, raw12Max)}")
+                }
+                val body = if (checks.isEmpty()) "no RAW formats" else checks.joinToString(", ")
+                "RAW Session (prev=${previewSize.width}x${previewSize.height}): $body"
+            }
+        } catch (e: InvocationTargetException) {
+            "RAW Session: err (${e.targetException?.message ?: e.targetException?.javaClass?.simpleName})"
+        } catch (e: Throwable) {
+            "RAW Session: err (${e.message ?: e.javaClass.simpleName})"
+        }
+
+        cachedSessionKey = key
+        cachedSessionReport = report
+        return report
+    }
+
+    private fun rawVideoAndDepthReport(
+        cm: CameraManager,
+        cameraId: String,
+        main: CameraCharacteristics,
+        caps: List<Int>,
+        map: StreamConfigurationMap?,
+    ): String = try {
+        val maxRawOut = main.get(CameraCharacteristics.REQUEST_MAX_NUM_OUTPUT_RAW) ?: 0
+        val active = main.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val activeStr = if (active != null) "${active.width()}x${active.height()}" else "-"
+        val whiteLvl = main.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
+        val bitStr = if (whiteLvl != null && whiteLvl > 0) {
+            "${32 - Integer.numberOfLeadingZeros(whiteLvl)}b(wht=$whiteLvl)"
+        } else "-"
+
+        val raw16Str = formatStreamSizes(map, ImageFormat.RAW_SENSOR, 2.0)
+        val raw10Str = formatStreamSizes(map, ImageFormat.RAW10, 1.25)
+        val raw12Str = formatStreamSizes(map, ImageFormat.RAW12, 1.5)
+        val sessionStr = probeRawSessionSupport(cm, cameraId, map)
+
+        val hasDepthCap = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT in caps
+        val depth16Str = formatStreamSizes(map, ImageFormat.DEPTH16, 2.0, limit = 2)
+
+        "RAW Video: maxOut=$maxRawOut, active=$activeStr, sensor=$bitStr\n" +
+            "RAW Streams: RAW16=[$raw16Str] | RAW10=[$raw10Str] | RAW12=[$raw12Str]\n" +
+            "$sessionStr\n" +
+            "Depth: cap=${if (hasDepthCap) "yes" else "no"}, DEPTH16=[$depth16Str]"
+    } catch (e: Exception) {
+        "RAW Video: unreadable (${e.message})"
     }
 
     fun capabilityReport(context: Context, camera: Camera?, photo: ImageCapture?): String = try {
@@ -122,6 +294,7 @@ internal object CameraDiagnostics {
             "lenses=${main.physicalCameraIds.size}, zoom=${zoom?.minZoomRatio}-${zoom?.maxZoomRatio}x\n" +
             "JPEG top4: $topJpegs\n" +
             "Sizes: RAW=${maxRaw ?: "-"}, JPEG_R=${maxJpegR ?: "-"}, hiResJPEG=${maxHiResJpeg ?: "-"}, hiResRAW=${maxHiResRaw ?: "-"}, shutter=$shutter\n" +
+            rawVideoAndDepthReport(cm, mainId, main, caps, map) + "\n" +
             graphicsReport(context) + "\n" + NativeCore.report() + "\n" + GpuCompute.report()
     } catch (e: Exception) {
         "Capabilities: unreadable (${e.message})"
