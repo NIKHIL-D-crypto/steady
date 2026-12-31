@@ -32,13 +32,22 @@ import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sign
 import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tanh
 import android.opengl.Matrix as GlMatrix
 
-// TAU is how slowly the "steady path" follows the real one (bigger = steadier but lags slow pans).
-// shortcut: fixed, make it a setting if the crop slider alone is not enough.
-private const val TAU = 0.65
+// Adaptive steady-path time constants: very smooth near center, accelerating smoothly near crop margins
+// with a zero-overshoot pan-velocity follower and tanh soft-knee wall so fast pans never slam the border.
+private const val TAU_CENTER = 1.05
+private const val TAU_ROLL = 0.95
+private const val TAU_VEL_S = 0.45
+private const val TAU_VEL_T = 0.55
+private const val SOFT_KNEE_XY = 0.72f
+private const val SOFT_KNEE_ROLL = 0.80f
 private const val ACCEL_STILL_MS2 = 0.045f // m/s^2 change from gravity that wakes stabilization (catches handheld tremor, sleeps on desk/tripod)
+private const val ACCEL_SHOCK_MS2 = 3.2f   // footstep impact threshold that damps blurry roll spikes
 private const val STILL_HOLD_NS = 600_000_000L // 600 ms of physical stillness before gating vision (prevents handheld false-still)
 
 private class Out(val output: SurfaceOutput, val eglSurface: EGLSurface, val width: Int, val height: Int)
@@ -77,6 +86,7 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
     private var gz = 0f
     private var hasG = false
     private var isStill = false
+    private var peakShockMs2 = 0f
     private val accelListener = object : SensorEventListener {
         override fun onSensorChanged(e: SensorEvent) {
             val x = e.values[0]
@@ -94,9 +104,12 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
             gx += 0.1f * dx
             gy += 0.1f * dy
             gz += 0.1f * dz
+            val d2 = dx * dx + dy * dy + dz * dz
             // Vector diff catches both linear shake and ~1 deg tilt (g*sin(1 deg) ~ 0.17 m/s^2).
-            if (dx * dx + dy * dy + dz * dz > ACCEL_STILL_MS2 * ACCEL_STILL_MS2) {
+            if (d2 > ACCEL_STILL_MS2 * ACCEL_STILL_MS2) {
                 lastMotionNs = SystemClock.elapsedRealtimeNanos()
+                val mag = sqrt(d2)
+                if (mag > peakShockMs2) peakShockMs2 = mag
             }
         }
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -167,10 +180,12 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
     private val outMatrix = FloatArray(16)
     private val shiftMatrix = FloatArray(16)
     private val finalMatrix = FloatArray(16)
-    private val motion = FloatArray(3)
+    private val motion = FloatArray(4) // dx, dy, roll(rad), confidence[0..1]
     private var fixS = 0f // how far the picture is currently slid, as a fraction of its width
     private var fixT = 0f // ... and of its height (up is positive)
     private var fixR = 0f // how far it is currently turned, in radians (anticlockwise is positive)
+    private var velS = 0f // low-passed horizontal pan velocity (fraction of width per frame)
+    private var velT = 0f // low-passed vertical pan velocity (fraction of height per frame)
     private var lastFrameNs = 0L
     private var frames = 0
     private var windowStartNs = 0L
@@ -240,6 +255,9 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
                 fixS = 0f
                 fixT = 0f
                 fixR = 0f
+                velS = 0f
+                velT = 0f
+                peakShockMs2 = 0f
                 lastFrameNs = 0L
                 estimator?.reset()
             }
@@ -359,6 +377,9 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
             motion[0] = 0f
             motion[1] = 0f
             motion[2] = 0f
+            motion[3] = 1f
+            velS = 0f
+            velT = 0f
             est.reset()
         } else {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
@@ -398,17 +419,66 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
 
         val dt = if (lastFrameNs == 0L) 0.033 else ((frameNs - lastFrameNs) * 1e-9).coerceIn(0.001, 0.2)
         lastFrameNs = frameNs
-        val keep = exp(-dt / TAU).toFloat()
+        val conf = motion[3].coerceIn(0f, 1f)
+        val shock = peakShockMs2
+        peakShockMs2 *= 0.45f
+
+        // Confidence gate damps blurry/ambiguous outlier frames instead of snapping the crop window.
+        val trust = ((conf - 0.15f) / 0.35f).coerceIn(0f, 1f)
+        val shockDampR = if (shock > ACCEL_SHOCK_MS2) (1f - ((shock - ACCEL_SHOCK_MS2) / 5f).coerceIn(0f, 0.75f)) else 1f
+        val trustR = ((conf - 0.30f) / 0.35f).coerceIn(0f, 1f) * shockDampR
+
         // Roll may use up to half the crop room; turning costs the most room along the picture's long side.
-        val rollLimit = (z - 1f) / 2f * min(smallW, smallH) / max(smallW, smallH)
-        fixR = max(-rollLimit, min(rollLimit, keep * (fixR - motion[2])))
+        val rollLimit = max(0f, (z - 1f) / 2f * min(smallW, smallH) / max(smallW, smallH))
+        val occR = if (rollLimit > 1e-5f) abs(fixR) / rollLimit else 0f
+        val tauR = TAU_ROLL / (1.0 + 1.2 * occR * occR * occR)
+        val keepR = exp(-dt / tauR).toFloat()
+        fixR = softClamp(keepR * (fixR - motion[2] * trustR), rollLimit, SOFT_KNEE_ROLL)
+
         // What is left for sliding; beyond this the edge of the camera picture would show.
         val c = cos(fixR)
         val sn = abs(sin(fixR))
-        val limitS = (z - c - sn * smallH / smallW) / 2f
-        val limitT = (z - c - sn * smallW / smallH) / 2f
-        fixS = max(-limitS, min(limitS, keep * (fixS - z * motion[0] / smallW)))
-        fixT = max(-limitT, min(limitT, keep * (fixT - z * motion[1] / smallH)))
+        val limitS = max(0f, (z - c - sn * smallH / smallW) / 2f)
+        val limitT = max(0f, (z - c - sn * smallW / smallH) / 2f)
+
+        val effS = (z * motion[0] / smallW) * trust
+        val effT = (z * motion[1] / smallH) * trust
+
+        // Zero-overshoot pan-intent velocity tracker: oscillatory hand tremor averages to ~0 (100% cancelled),
+        // while sustained directional pans ramp panFollow smoothly so crop stays centered with zero stop bounce.
+        val aVelS = (1.0 - exp(-dt / TAU_VEL_S)).toFloat()
+        val aVelT = (1.0 - exp(-dt / TAU_VEL_T)).toFloat()
+        velS += aVelS * (effS - velS)
+        velT += aVelT * (effT - velT)
+
+        val panGainS = 0.85f * smoothstep(0.0025f, 0.0075f, abs(velS))
+        val panGainT = 0.80f * smoothstep(0.0020f, 0.0065f, abs(velT))
+        val panFollowS = if (effS * velS > 0f) sign(effS) * min(abs(effS), panGainS * abs(velS)) else 0f
+        val panFollowT = if (effT * velT > 0f) sign(effT) * min(abs(effT), panGainT * abs(velT)) else 0f
+
+        val occS = if (limitS > 1e-5f) abs(fixS) / limitS else 0f
+        val occT = if (limitT > 1e-5f) abs(fixT) / limitT else 0f
+        val tauS = TAU_CENTER / (1.0 + 3.0 * occS * occS * occS)
+        val tauT = TAU_CENTER / (1.0 + 3.0 * occT * occT * occT)
+        val keepS = exp(-dt / tauS).toFloat()
+        val keepT = exp(-dt / tauT).toFloat()
+
+        fixS = softClamp(keepS * fixS - (effS - panFollowS), limitS, SOFT_KNEE_XY)
+        fixT = softClamp(keepT * fixT - (effT - panFollowT), limitT, SOFT_KNEE_XY)
+    }
+
+    private fun smoothstep(e0: Float, e1: Float, x: Float): Float {
+        val u = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
+        return u * u * (3f - 2f * u)
+    }
+
+    private fun softClamp(v: Float, limit: Float, kneeFrac: Float): Float {
+        if (limit <= 1e-6f) return 0f
+        val knee = kneeFrac * limit
+        val av = abs(v)
+        if (av <= knee) return v
+        val room = limit - knee
+        return sign(v) * (knee + room * tanh(((av - knee) / room).toDouble()).toFloat())
     }
 
     private fun bindQuad(pos: Int, tex: Int) {
@@ -460,12 +530,13 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
             val fps = frames * 1e9 / (now - windowStartNs)
             val enhTag = if (enhance == Enhance.OFF) enhance.label else "${enhance.label}(${if (fastEnhance) "5t" else "9t"})"
             if (!released) onMetrics(
-                "Steady stage: %.0f fps%s | shake %+.1f,%+.1f | slide %+.1f%%,%+.1f%% | roll %+.2f° | compute=%s | enh=%s"
+                "Steady stage: %.0f fps%s | shake %+.1f,%+.1f (c=%.2f) | slide %+.1f%%,%+.1f%% | roll %+.2f° | compute=%s | enh=%s"
                     .format(
                         fps,
                         if (enabled && isStill) " [STILL]" else "",
                         motion[0],
                         motion[1],
+                        motion[3],
                         fixS * 100,
                         fixT * 100,
                         Math.toDegrees(fixR.toDouble()),
@@ -492,6 +563,9 @@ class StabilizerProcessor(context: Context, private val onMetrics: (String) -> U
         fixS = 0f
         fixT = 0f
         fixR = 0f
+        velS = 0f
+        velT = 0f
+        peakShockMs2 = 0f
         lastFrameNs = 0L
         val longSide = max(outW, outH).toFloat()
         smallW = max(16, (outW * SMALL / longSide).roundToInt())
