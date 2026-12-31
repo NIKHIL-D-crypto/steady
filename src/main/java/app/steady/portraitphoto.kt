@@ -87,7 +87,7 @@ class PortraitShooter(
                 val bh = max(16, (h * scale).roundToInt())
                 work = Bitmap.createScaledBitmap(full, bw, bh, true)
 
-                // ML Kit segments subjects more accurately upright; rotate the small copy, then un-rotate its mask.
+                // ML Kit and MiDaS depth both perform best upright; rotate the small copy once, then un-rotate results.
                 upright = rotateBitmap(work, deg)
                 val segResult = Tasks.await(segmenter.process(InputImage.fromBitmap(upright, 0)))
                 val buf = segResult.foregroundConfidenceMask
@@ -96,32 +96,64 @@ class PortraitShooter(
                 buf.rewind()
                 buf.get(upMask)
                 val mask = unrotateMask(upMask, upright.width, upright.height, deg)
-                upright.recycle()
-                upright = null
+                val tSeg1 = System.currentTimeMillis()
 
                 var maxConf = 0f
                 for (v in mask) if (v > maxConf) maxConf = v
                 if (maxConf < 0.5f) {
                     message = "No foreground subject detected — try getting closer or better light"
                 } else {
+                    // Run Portrait 2.0 MiDaS Small depth estimation while upright bitmap is ready.
+                    val depthRes = PortraitDepth.estimate(context, upright) { status ->
+                        handler.post { say(status) }
+                    }
+                    val tDepth1 = System.currentTimeMillis()
+                    upright.recycle()
+                    upright = null
+
                     val smallPx = IntArray(bw * bh)
                     work.getPixels(smallPx, 0, bw, 0, 0, bw, bh)
                     work.recycle()
                     work = null
 
-                    // Edge-aware guided filter snaps the 1024-px ML Kit mask tightly onto petals, leaves & hair,
-                    // eliminating the pasted-cutout look before blurring and compositing.
-                    val refined = refineMaskGuided(smallPx, mask, bw, bh)
-                    for (i in mask.indices) mask[i] = smoothstep(0.28f, 0.76f, refined[i])
+                    // Edge-aware guided filter snaps the 1024-px ML Kit mask tightly onto petals, leaves & hair.
+                    val refinedMask = refineGuided(smallPx, mask, bw, bh, r = 4, eps = 0.0015f)
+                    for (i in mask.indices) mask[i] = smoothstep(0.28f, 0.76f, refinedMask[i])
 
                     // Radius 3..18 px at 1024-px scale (~12..72 px equivalent bokeh at 12 MP).
                     val radius = 3f + (blurPct.coerceIn(10, 100) - 10) * 15f / 90f
                     val tBlur0 = System.currentTimeMillis()
-                    val gpuRes = PortraitBlurGpu.maskedDiscBokeh(smallPx, mask, bw, bh, radius)
+
+                    var focusTag = ""
+                    var usedDepth = false
+                    var gpuRes: PortraitBlurGpu.Result? = null
+                    var sharpWeight = mask
+
+                    if (depthRes.map != null) {
+                        val rawDepthFull = PortraitDepth.unrotateAndUpscale(
+                            depthRes.map, depthRes.width, depthRes.height, deg, bw, bh
+                        )
+                        val snappedDepth = refineGuided(smallPx, rawDepthFull, bw, bh, r = 6, eps = 0.002f)
+                        val cocRes = PortraitDepth.buildCocMap(snappedDepth, mask, bw, bh)
+                        focusTag = " focus=%.2f".format(Locale.US, cocRes.focusDepth)
+                        val dGpu = PortraitBlurGpu.depthAwareBokeh(smallPx, snappedDepth, cocRes.coc, bw, bh, radius)
+                        if (dGpu.pixels != null) {
+                            gpuRes = dGpu
+                            usedDepth = true
+                            // Smooth full-res blend: 1.0 (sharp original) where CoC <= 0.02, 0.0 (depth-blurred) >= 0.18.
+                            sharpWeight = FloatArray(bw * bh) { i ->
+                                1f - smoothstep(0.02f, 0.18f, cocRes.coc[i])
+                            }
+                        }
+                    }
+
+                    if (gpuRes == null) {
+                        gpuRes = PortraitBlurGpu.maskedDiscBokeh(smallPx, mask, bw, bh, radius)
+                    }
                     val usedGpu = gpuRes.pixels != null
                     val bgBlur = gpuRes.pixels ?: maskedDiscBokeh(smallPx, mask, bw, bh, radius)
                     val tBlur1 = System.currentTimeMillis()
-                    compositeFull(full, bgBlur, mask, bw, bh)
+                    compositeFull(full, bgBlur, sharpWeight, bw, bh)
                     val tComp1 = System.currentTimeMillis()
 
                     FileOutputStream(resultFile).use { full.compress(Bitmap.CompressFormat.JPEG, 97, it) }
@@ -132,7 +164,8 @@ class PortraitShooter(
                     val name = "STEADY_PORTRAIT_$stamp.jpg"
                     val ok = saveToPictures(context, resultFile, name)
                     val secs = (System.currentTimeMillis() - started) / 1000.0
-                    val profile = "Profile(gpu=$usedGpu, ${gpuRes.note}): seg=${tBlur0 - started}ms blur=${tBlur1 - tBlur0}ms comp=${tComp1 - tBlur1}ms (${bw}x$bh)"
+                    val depthTag = "depth=${depthRes.note}$focusTag${if (!usedDepth && depthRes.map != null) " (fallback)" else ""}"
+                    val profile = "Profile(gpu=$usedGpu, ${gpuRes.note} | $depthTag): seg=${tSeg1 - started}ms depth=${tDepth1 - tSeg1}ms blur=${tBlur1 - tBlur0}ms comp=${tComp1 - tBlur1}ms (${bw}x$bh)"
                     message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, blur $blurPct%%, done in %.1f s".format(secs) + "\n" + profile
                     else "Saving the portrait photo failed"
                 }
@@ -214,8 +247,8 @@ class PortraitShooter(
         }
     }
 
-    // Fast luminance-guided filter (radius 4) snaps soft segmentation masks cleanly to real subject edges.
-    private fun refineMaskGuided(px: IntArray, rawMask: FloatArray, w: Int, h: Int): FloatArray {
+    // Fast luminance-guided filter snaps soft segmentation masks and upscaled depth maps to real edges.
+    private fun refineGuided(px: IntArray, input: FloatArray, w: Int, h: Int, r: Int, eps: Float): FloatArray {
         val n = w * h
         val guide = FloatArray(n)
         val guideSq = FloatArray(n)
@@ -226,21 +259,19 @@ class PortraitShooter(
             val l = (0.2126f * ((c ushr 16) and 255) + 0.7152f * ((c ushr 8) and 255) + 0.0722f * (c and 255)) * inv255
             guide[i] = l
             guideSq[i] = l * l
-            guideMask[i] = l * rawMask[i]
+            guideMask[i] = l * input[i]
         }
         val tmp = FloatArray(n)
         val meanI = FloatArray(n)
         val meanP = FloatArray(n)
         val corrI = FloatArray(n)
         val corrIp = FloatArray(n)
-        val r = 4
         boxBlur2d(guide, w, h, r, tmp, meanI)
-        boxBlur2d(rawMask, w, h, r, tmp, meanP)
+        boxBlur2d(input, w, h, r, tmp, meanP)
         boxBlur2d(guideSq, w, h, r, tmp, corrI)
         boxBlur2d(guideMask, w, h, r, tmp, corrIp)
 
         // Reuse guideSq as `a` and guideMask as `b`, then box-blur into meanI / meanP.
-        val eps = 0.0015f
         for (i in 0 until n) {
             val varI = max(0f, corrI[i] - meanI[i] * meanI[i])
             val covIp = corrIp[i] - meanI[i] * meanP[i]
