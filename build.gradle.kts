@@ -19,6 +19,10 @@ android {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
+    androidResources {
+        // Keep bundled .tflite models uncompressed so LiteRT can memory-map them directly.
+        noCompress += "tflite"
+    }
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -41,4 +45,9 @@ dependencies {
     implementation("androidx.media3:media3-transformer:1.11.1")
     // On-device subject segmentation (people, pets, objects) for Portrait mode bokeh (~200 KB; model via Play Services).
     implementation("com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1")
+    // LiteRT runtime + GPU delegate for Portrait 2.0 monocular depth estimation (MiDaS Small).
+    val litert = "1.4.0"
+    implementation("com.google.ai.edge.litert:litert:$litert")
+    implementation("com.google.ai.edge.litert:litert-gpu:$litert")
+    implementation("com.google.ai.edge.litert:litert-gpu-api:$litert")
 }
