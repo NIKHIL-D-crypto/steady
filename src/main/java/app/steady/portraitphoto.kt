@@ -104,27 +104,26 @@ class PortraitShooter(
         return Triple(resized, fullW, fullH)
     }
 
+    private fun setStage(stage: String?) {
+        val sp = context.applicationContext.getSharedPreferences("steady_crash", Context.MODE_PRIVATE)
+        val ed = sp.edit()
+        if (stage == null) ed.remove("portrait_stage") else ed.putString("portrait_stage", stage)
+        ed.commit()
+    }
+
     private fun process(raw: File) {
         say("Finding subject…")
         val started = System.currentTimeMillis()
         Thread {
             var message: String
             val resultFile = File(context.cacheDir, "portrait_${stamp}_out.jpg")
-            val subjectOpts = SubjectSegmenterOptions.SubjectResultOptions.Builder()
-                .enableConfidenceMask()
-                .build()
-            var segmenter: SubjectSegmenter? =
-                SubjectSegmentation.getClient(
-                    SubjectSegmenterOptions.Builder()
-                        .enableForegroundConfidenceMask()
-                        .enableMultipleSubjects(subjectOpts)
-                        .build()
-                )
+            var segmenter: SubjectSegmenter? = null
             var full: Bitmap? = null
             var work: Bitmap? = null
             var upright: Bitmap? = null
             var mlUpright: Bitmap? = null
             try {
+                setStage("decode_work")
                 val deg = exifDegrees(raw)
                 val targetLong = pickWorkLongSide()
                 val (workBmp, w, h) = decodeWorkBitmap(raw, targetLong)
@@ -145,7 +144,35 @@ class PortraitShooter(
 
                 val hasTap = tapFocusX in 0f..1f && tapFocusY in 0f..1f
 
-                // Step 1: ML Kit Subject Segmentation, then close client immediately to release native RAM.
+                // Step 1: ML Kit Subject Segmentation (safely falls back to foreground-only if multi-subject fails).
+                setStage("seg_init")
+                segmenter = try {
+                    if (hasTap) {
+                        val subjectOpts = SubjectSegmenterOptions.SubjectResultOptions.Builder()
+                            .enableConfidenceMask()
+                            .build()
+                        SubjectSegmentation.getClient(
+                            SubjectSegmenterOptions.Builder()
+                                .enableForegroundConfidenceMask()
+                                .enableMultipleSubjects(subjectOpts)
+                                .build()
+                        )
+                    } else {
+                        SubjectSegmentation.getClient(
+                            SubjectSegmenterOptions.Builder()
+                                .enableForegroundConfidenceMask()
+                                .build()
+                        )
+                    }
+                } catch (_: Throwable) {
+                    SubjectSegmentation.getClient(
+                        SubjectSegmenterOptions.Builder()
+                            .enableForegroundConfidenceMask()
+                            .build()
+                    )
+                }
+
+                setStage("seg_run")
                 val tSeg0 = System.currentTimeMillis()
                 val activeSeg = segmenter ?: throw IllegalStateException("Segmenter unavailable")
                 val segResult = Tasks.await(activeSeg.process(InputImage.fromBitmap(mlBmp, 0)))
@@ -214,6 +241,7 @@ class PortraitShooter(
                     message = "No foreground subject detected — try getting closer or better light"
                 } else {
                     // Step 2: LiteRT depth estimation (full-res 50 MB bitmap is NOT decoded yet).
+                    setStage("depth")
                     val tDepth0 = System.currentTimeMillis()
                     val depthRes = PortraitDepth.estimate(context, upBmp) { status ->
                         handler.post { say(status) }
@@ -225,6 +253,7 @@ class PortraitShooter(
                     if (maxConf < 0.5f && depthRes.map == null) {
                         message = "No foreground subject detected — try getting closer or better light"
                     } else {
+                        setStage("rgb_guided")
                         handler.post { say("Rendering depth bokeh…") }
                         val smallPx = IntArray(bw * bh)
                         workBmp.getPixels(smallPx, 0, bw, 0, 0, bw, bh)
@@ -259,6 +288,7 @@ class PortraitShooter(
                                 else -> "auto"
                             }
                             focusTag = " focus=%.2f($srcTag)".format(Locale.US, cocRes.focusDepth)
+                            setStage("gpu_bokeh")
                             val dGpu = PortraitBlurGpu.depthAwareBokeh(
                                 smallPx, snappedDepth, cocRes.bgCoc, cocRes.nearCoc, bw, bh, radius
                             )
@@ -281,6 +311,7 @@ class PortraitShooter(
                         val tBlur1 = System.currentTimeMillis()
 
                         // Step 3: Decode full-resolution photo ONLY now for strip compositing + JPEG save.
+                        setStage("full_composite")
                         val fullOpts = BitmapFactory.Options().apply {
                             inPreferredConfig = Bitmap.Config.ARGB_8888
                             inMutable = true
@@ -307,9 +338,10 @@ class PortraitShooter(
                 }
             } catch (e: OutOfMemoryError) {
                 message = "Portrait blur ran out of memory on this phone"
-            } catch (e: Exception) {
-                message = "Portrait failed: ${e.message}"
+            } catch (t: Throwable) {
+                message = "Portrait failed (${t.javaClass.simpleName}): ${t.message}"
             } finally {
+                setStage(null)
                 runCatching { segmenter?.close() }
                 if (mlUpright != null && mlUpright !== upright) mlUpright.recycle()
                 upright?.recycle()

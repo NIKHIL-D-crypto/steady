@@ -304,8 +304,38 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    private var lastCrashLine = ""
+
+    private fun initCrashRecorder() {
+        val sp = getSharedPreferences("steady_crash", MODE_PRIVATE)
+        val prevExc = sp.getString("last_exc", null)
+        val prevStage = sp.getString("portrait_stage", null)
+        val parts = ArrayList<String>()
+        if (!prevExc.isNullOrBlank()) parts.add(prevExc)
+        if (!prevStage.isNullOrBlank()) parts.add("stuck_stage=$prevStage")
+        if (parts.isNotEmpty()) {
+            lastCrashLine = "Last crash: " + parts.joinToString(" | ")
+            sp.edit().remove("last_exc").remove("portrait_stage").commit()
+        }
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, ex ->
+            runCatching {
+                val top = ex.stackTrace.firstOrNull { it.className.startsWith("app.steady") }
+                    ?: ex.stackTrace.firstOrNull()
+                val where = top?.let { "${it.fileName}:${it.lineNumber}" } ?: "?"
+                val summary = "${ex.javaClass.simpleName}@$where: ${ex.message?.take(120) ?: ""}"
+                getSharedPreferences("steady_crash", MODE_PRIVATE)
+                    .edit()
+                    .putString("last_exc", summary)
+                    .commit()
+            }
+            prevHandler?.uncaughtException(thread, ex)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        initCrashRecorder()
         defaultOrientation = requestedOrientation
         showInfo = prefs.getBoolean("info", false)
         cropPct = prefs.getInt("crop", 10)
@@ -671,9 +701,9 @@ class MainActivity : ComponentActivity() {
                 .trim()
         }
         val lines = if (showInfo) {
-            listOf(session.stabLine, session.extensionsLine, metrics, powerLine, visibleMsg, "(long-press info to copy)")
+            listOf(lastCrashLine, session.stabLine, session.extensionsLine, metrics, powerLine, visibleMsg, "(long-press info to copy)")
         } else {
-            listOf(visibleMsg)
+            listOf(lastCrashLine, visibleMsg)
         }
         status.text = lines.filter { it.isNotEmpty() }.joinToString("\n")
         status.visibility = if (status.text.isEmpty()) View.GONE else View.VISIBLE
