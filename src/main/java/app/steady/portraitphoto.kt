@@ -12,6 +12,7 @@ import androidx.camera.core.ImageCaptureException
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenter
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
 import java.io.File
 import java.io.FileOutputStream
@@ -30,12 +31,12 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 // Portrait 2.0 shooter:
-//  - Runs ML Kit Subject Segmentation (with per-subject masks) and LiteRT Depth Anything V2 Small
-//    (or MiDaS Small fallback) in parallel on the upright working copy.
-//  - Uses RAM-gated working resolution (1536 px on >=4.5 GB phones, 1024 px on 3 GB phones).
+//  - Decodes a lightweight subsampled working bitmap first (keeping the 50 MB full-res JPEG decode
+//    deferred until final compositing so peak RAM stays well below Android's LMK kill limit).
+//  - Runs ML Kit Subject Segmentation (with per-subject masks), frees ML Kit before running LiteRT
+//    Depth Anything V2 Small (or MiDaS Small fallback) so two TFLite/GPU engines never compete.
 //  - Refines both the segmentation mask and upscaled depth map with a fast 3-channel RGB-guided
-//    filter (snapping color edges even when foreground and background share identical luminance).
-//  - Supports tap-to-focus depth anchoring and renders 4-pass layered 7-blade optical bokeh on GPU.
+//    filter, supports tap-to-focus depth anchoring, and renders 4-pass layered 7-blade bokeh on GPU.
 class PortraitShooter(
     private val context: Context,
     private val capture: ImageCapture,
@@ -69,11 +70,42 @@ class PortraitShooter(
         am?.getMemoryInfo(memInfo)
         val totalBytes = memInfo.totalMem
         val largeHeapMb = am?.largeMemoryClass ?: 256
-        return if (totalBytes >= 4_500_000_000L && largeHeapMb >= 384) 1536f else 1024f
+        return if (totalBytes >= 5_500_000_000L && largeHeapMb >= 384) 1280f else 1024f
+    }
+
+    // Decodes the captured JPEG directly into a small working bitmap via inSampleSize without
+    // allocating the 50 MB full-resolution 12 MP bitmap during ML Kit + Depth inference.
+    private fun decodeWorkBitmap(raw: File, targetLong: Float): Triple<Bitmap, Int, Int> {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(raw.absolutePath, bounds)
+        val fullW = bounds.outWidth
+        val fullH = bounds.outHeight
+        if (fullW <= 0 || fullH <= 0) throw IllegalStateException("Cannot read photo bounds")
+
+        val longSide = max(fullW, fullH)
+        var sample = 1
+        while ((longSide / (sample * 2)) >= targetLong.toInt()) sample *= 2
+
+        val decOpts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inSampleSize = sample
+        }
+        val sampled = BitmapFactory.decodeFile(raw.absolutePath, decOpts)
+            ?: throw IllegalStateException("Cannot decode working photo")
+
+        val scale = min(1f, targetLong / longSide)
+        val bw = max(16, (fullW * scale).roundToInt())
+        val bh = max(16, (fullH * scale).roundToInt())
+        if (sampled.width == bw && sampled.height == bh) {
+            return Triple(sampled, fullW, fullH)
+        }
+        val resized = Bitmap.createScaledBitmap(sampled, bw, bh, true)
+        sampled.recycle()
+        return Triple(resized, fullW, fullH)
     }
 
     private fun process(raw: File) {
-        say("Analyzing depth & subject…")
+        say("Finding subject…")
         val started = System.currentTimeMillis()
         Thread {
             var message: String
@@ -81,36 +113,27 @@ class PortraitShooter(
             val subjectOpts = SubjectSegmenterOptions.SubjectResultOptions.Builder()
                 .enableConfidenceMask()
                 .build()
-            val segmenter = SubjectSegmentation.getClient(
-                SubjectSegmenterOptions.Builder()
-                    .enableForegroundConfidenceMask()
-                    .enableMultipleSubjects(subjectOpts)
-                    .build()
-            )
+            var segmenter: SubjectSegmenter? =
+                SubjectSegmentation.getClient(
+                    SubjectSegmenterOptions.Builder()
+                        .enableForegroundConfidenceMask()
+                        .enableMultipleSubjects(subjectOpts)
+                        .build()
+                )
             var full: Bitmap? = null
             var work: Bitmap? = null
             var upright: Bitmap? = null
             var mlUpright: Bitmap? = null
             try {
                 val deg = exifDegrees(raw)
-                val opts = BitmapFactory.Options().apply {
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                    inMutable = true
-                }
-                full = BitmapFactory.decodeFile(raw.absolutePath, opts)
-                    ?: throw IllegalStateException("Cannot decode photo")
-                val w = full.width
-                val h = full.height
-
                 val targetLong = pickWorkLongSide()
-                val longSide = max(w, h)
-                val scale = min(1f, targetLong / longSide)
-                val bw = max(16, (w * scale).roundToInt())
-                val bh = max(16, (h * scale).roundToInt())
-                work = Bitmap.createScaledBitmap(full, bw, bh, true)
+                val (workBmp, w, h) = decodeWorkBitmap(raw, targetLong)
+                work = workBmp
+                val bw = workBmp.width
+                val bh = workBmp.height
 
-                // Upright copy for depth; keep ML Kit input <= 1024 px so segmentation stays fast even at 1536 px work size.
-                val upBmp = rotateBitmap(work, deg)
+                // Upright copy for ML Kit and Depth; run sequentially to keep native & GPU RAM low.
+                val upBmp = rotateBitmap(workBmp, deg)
                 upright = upBmp
                 val uw = upBmp.width
                 val uh = upBmp.height
@@ -122,30 +145,11 @@ class PortraitShooter(
 
                 val hasTap = tapFocusX in 0f..1f && tapFocusY in 0f..1f
 
-                // Overlap ML Kit Subject Segmentation and LiteRT Depth Anything V2 on two parallel threads.
-                val aiPool = Executors.newFixedThreadPool(2)
-                var segMs = 0L
-                var depthMs = 0L
-                val (segResult, depthRes) = try {
-                    val segFuture = aiPool.submit(Callable {
-                        val t0 = System.currentTimeMillis()
-                        val res = Tasks.await(segmenter.process(InputImage.fromBitmap(mlBmp, 0)))
-                        segMs = System.currentTimeMillis() - t0
-                        res
-                    })
-                    val depthFuture = aiPool.submit(Callable {
-                        val t0 = System.currentTimeMillis()
-                        val res = PortraitDepth.estimate(context, upBmp) { status ->
-                            handler.post { say(status) }
-                        }
-                        depthMs = System.currentTimeMillis() - t0
-                        res
-                    })
-                    segFuture.get() to depthFuture.get()
-                } finally {
-                    aiPool.shutdown()
-                }
-                val tAiDone = System.currentTimeMillis()
+                // Step 1: ML Kit Subject Segmentation, then close client immediately to release native RAM.
+                val tSeg0 = System.currentTimeMillis()
+                val activeSeg = segmenter ?: throw IllegalStateException("Segmenter unavailable")
+                val segResult = Tasks.await(activeSeg.process(InputImage.fromBitmap(mlBmp, 0)))
+                val segMs = System.currentTimeMillis() - tSeg0
 
                 // Pick tapped per-subject mask when multiple subjects exist; otherwise full foreground mask.
                 var pickedSubj = false
@@ -197,96 +201,116 @@ class PortraitShooter(
                     }
                 }
 
-                if (mlUpright !== upright) mlUpright.recycle()
+                runCatching { segmenter?.close() }
+                segmenter = null
+                if (mlBmp !== upBmp) mlBmp.recycle()
                 mlUpright = null
-                upright.recycle()
-                upright = null
 
                 val mask = PortraitDepth.unrotateAndUpscale(upMaskRaw, mlW, mlH, deg, bw, bh)
 
                 var maxConf = 0f
                 for (v in mask) if (v > maxConf) maxConf = v
-                if (maxConf < 0.5f && !(hasTap && depthRes.map != null)) {
+                if (maxConf < 0.5f && !hasTap) {
                     message = "No foreground subject detected — try getting closer or better light"
                 } else {
-                    handler.post { say("Rendering depth bokeh…") }
-                    val smallPx = IntArray(bw * bh)
-                    work.getPixels(smallPx, 0, bw, 0, 0, bw, bh)
-                    work.recycle()
-                    work = null
+                    // Step 2: LiteRT depth estimation (full-res 50 MB bitmap is NOT decoded yet).
+                    val tDepth0 = System.currentTimeMillis()
+                    val depthRes = PortraitDepth.estimate(context, upBmp) { status ->
+                        handler.post { say(status) }
+                    }
+                    val depthMs = System.currentTimeMillis() - tDepth0
+                    upBmp.recycle()
+                    upright = null
 
-                    // Fast 3-channel RGB-guided filter snaps soft mask & depth edges to true color boundaries.
-                    val refinedMask = refineGuidedRgb(smallPx, mask, bw, bh, rSub = 4, eps = 0.0018f)
-                    for (i in mask.indices) mask[i] = smoothstep(0.28f, 0.76f, refinedMask[i])
+                    if (maxConf < 0.5f && depthRes.map == null) {
+                        message = "No foreground subject detected — try getting closer or better light"
+                    } else {
+                        handler.post { say("Rendering depth bokeh…") }
+                        val smallPx = IntArray(bw * bh)
+                        workBmp.getPixels(smallPx, 0, bw, 0, 0, bw, bh)
+                        workBmp.recycle()
+                        work = null
 
-                    // Scale bokeh radius proportionally with working resolution (~12..72 px equivalent at 12 MP).
-                    val resScale = max(bw, bh) / 1024f
-                    val radius = (3f + (blurPct.coerceIn(10, 100) - 10) * 15f / 90f) * resScale
-                    val tBlur0 = System.currentTimeMillis()
+                        // Fast 3-channel RGB-guided filter snaps soft mask & depth edges to true color boundaries.
+                        val refinedMask = refineGuidedRgb(smallPx, mask, bw, bh, rSub = 4, eps = 0.0018f)
+                        for (i in mask.indices) mask[i] = smoothstep(0.28f, 0.76f, refinedMask[i])
 
-                    var focusTag = ""
-                    var usedDepth = false
-                    var gpuRes: PortraitBlurGpu.Result? = null
-                    var sharpWeight = mask
+                        // Scale bokeh radius proportionally with working resolution (~12..72 px equivalent at 12 MP).
+                        val resScale = max(bw, bh) / 1024f
+                        val radius = (3f + (blurPct.coerceIn(10, 100) - 10) * 15f / 90f) * resScale
+                        val tBlur0 = System.currentTimeMillis()
 
-                    if (depthRes.map != null) {
-                        val rawDepthFull = PortraitDepth.unrotateAndUpscale(
-                            depthRes.map, depthRes.width, depthRes.height, deg, bw, bh
-                        )
-                        val snappedDepth = refineGuidedRgb(smallPx, rawDepthFull, bw, bh, rSub = 5, eps = 0.0022f)
-                        val cocRes = PortraitDepth.buildCocMap(
-                            snappedDepth, mask, bw, bh, tapFocusX, tapFocusY, deg
-                        )
-                        val srcTag = when {
-                            cocRes.tapped && pickedSubj -> "tap+subj"
-                            cocRes.tapped -> "tap"
-                            else -> "auto"
-                        }
-                        focusTag = " focus=%.2f($srcTag)".format(Locale.US, cocRes.focusDepth)
-                        val dGpu = PortraitBlurGpu.depthAwareBokeh(
-                            smallPx, snappedDepth, cocRes.bgCoc, cocRes.nearCoc, bw, bh, radius
-                        )
-                        if (dGpu.pixels != null) {
-                            gpuRes = dGpu
-                            usedDepth = true
-                            // Preserve sharp original pixels only where neither bgCoc nor nearCoc is active;
-                            // dilate nearCoc slightly so soft near-foreground bleed is kept cleanly over focus edges.
-                            val nearHalo = maxPool3x3(cocRes.nearCoc, bw, bh)
-                            sharpWeight = FloatArray(bw * bh) { i ->
-                                val cMax = max(cocRes.bgCoc[i], nearHalo[i])
-                                1f - smoothstep(0.02f, 0.16f, cMax)
+                        var focusTag = ""
+                        var usedDepth = false
+                        var gpuRes: PortraitBlurGpu.Result? = null
+                        var sharpWeight = mask
+
+                        if (depthRes.map != null) {
+                            val rawDepthFull = PortraitDepth.unrotateAndUpscale(
+                                depthRes.map, depthRes.width, depthRes.height, deg, bw, bh
+                            )
+                            val snappedDepth = refineGuidedRgb(smallPx, rawDepthFull, bw, bh, rSub = 5, eps = 0.0022f)
+                            val cocRes = PortraitDepth.buildCocMap(
+                                snappedDepth, mask, bw, bh, tapFocusX, tapFocusY, deg
+                            )
+                            val srcTag = when {
+                                cocRes.tapped && pickedSubj -> "tap+subj"
+                                cocRes.tapped -> "tap"
+                                else -> "auto"
+                            }
+                            focusTag = " focus=%.2f($srcTag)".format(Locale.US, cocRes.focusDepth)
+                            val dGpu = PortraitBlurGpu.depthAwareBokeh(
+                                smallPx, snappedDepth, cocRes.bgCoc, cocRes.nearCoc, bw, bh, radius
+                            )
+                            if (dGpu.pixels != null) {
+                                gpuRes = dGpu
+                                usedDepth = true
+                                val nearHalo = maxPool3x3(cocRes.nearCoc, bw, bh)
+                                sharpWeight = FloatArray(bw * bh) { i ->
+                                    val cMax = max(cocRes.bgCoc[i], nearHalo[i])
+                                    1f - smoothstep(0.02f, 0.16f, cMax)
+                                }
                             }
                         }
+
+                        if (gpuRes == null) {
+                            gpuRes = PortraitBlurGpu.maskedDiscBokeh(smallPx, mask, bw, bh, radius)
+                        }
+                        val usedGpu = gpuRes.pixels != null
+                        val bgBlur = gpuRes.pixels ?: maskedDiscBokeh(smallPx, mask, bw, bh, radius)
+                        val tBlur1 = System.currentTimeMillis()
+
+                        // Step 3: Decode full-resolution photo ONLY now for strip compositing + JPEG save.
+                        val fullOpts = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                            inMutable = true
+                        }
+                        val fullBmp = BitmapFactory.decodeFile(raw.absolutePath, fullOpts)
+                            ?: throw IllegalStateException("Cannot decode full photo")
+                        full = fullBmp
+                        compositeFull(fullBmp, bgBlur, sharpWeight, bw, bh)
+                        val tComp1 = System.currentTimeMillis()
+
+                        FileOutputStream(resultFile).use { fullBmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }
+                        fullBmp.recycle()
+                        full = null
+                        copyExif(raw, resultFile)
+
+                        val name = "STEADY_PORTRAIT_$stamp.jpg"
+                        val ok = saveToPictures(context, resultFile, name)
+                        val secs = (System.currentTimeMillis() - started) / 1000.0
+                        val depthTag = "depth=${depthRes.note}$focusTag${if (!usedDepth && depthRes.map != null) " (fallback)" else ""}"
+                        val profile = "Profile(gpu=$usedGpu, ${gpuRes.note} | $depthTag): seg=${segMs}ms depth=${depthMs}ms blur=${tBlur1 - tBlur0}ms comp=${tComp1 - tBlur1}ms (${bw}x$bh)"
+                        message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, blur $blurPct%%, done in %.1f s".format(secs) + "\n" + profile
+                        else "Saving the portrait photo failed"
                     }
-
-                    if (gpuRes == null) {
-                        gpuRes = PortraitBlurGpu.maskedDiscBokeh(smallPx, mask, bw, bh, radius)
-                    }
-                    val usedGpu = gpuRes.pixels != null
-                    val bgBlur = gpuRes.pixels ?: maskedDiscBokeh(smallPx, mask, bw, bh, radius)
-                    val tBlur1 = System.currentTimeMillis()
-                    compositeFull(full, bgBlur, sharpWeight, bw, bh)
-                    val tComp1 = System.currentTimeMillis()
-
-                    FileOutputStream(resultFile).use { full.compress(Bitmap.CompressFormat.JPEG, 97, it) }
-                    full.recycle()
-                    full = null
-                    copyExif(raw, resultFile)
-
-                    val name = "STEADY_PORTRAIT_$stamp.jpg"
-                    val ok = saveToPictures(context, resultFile, name)
-                    val secs = (System.currentTimeMillis() - started) / 1000.0
-                    val depthTag = "depth=${depthRes.note}$focusTag${if (!usedDepth && depthRes.map != null) " (fallback)" else ""}"
-                    val profile = "Profile(gpu=$usedGpu, ${gpuRes.note} | $depthTag): ai=${tAiDone - started}ms(seg=${segMs}ms,depth=${depthMs}ms) blur=${tBlur1 - tBlur0}ms comp=${tComp1 - tBlur1}ms (${bw}x$bh)"
-                    message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, blur $blurPct%%, done in %.1f s".format(secs) + "\n" + profile
-                    else "Saving the portrait photo failed"
                 }
             } catch (e: OutOfMemoryError) {
                 message = "Portrait blur ran out of memory on this phone"
             } catch (e: Exception) {
                 message = "Portrait failed: ${e.message}"
             } finally {
-                segmenter.close()
+                runCatching { segmenter?.close() }
                 if (mlUpright != null && mlUpright !== upright) mlUpright.recycle()
                 upright?.recycle()
                 work?.recycle()
@@ -427,7 +451,6 @@ class PortraitShooter(
         blurProd(gS, gS, vGG); blurProd(gS, bS, vGB); blurProd(bS, bS, vBB)
         blurProd(rS, pS, cRP); blurProd(gS, pS, cGP); blurProd(bS, pS, cBP)
 
-        // Reuse rS, gS, bS, pS to hold per-pixel (aR, aG, aB, b0) before final box smoothing.
         for (i in 0 until sn) {
             val rr = vRR[i] - mR[i] * mR[i] + eps
             val rg = vRG[i] - mR[i] * mG[i]
@@ -458,13 +481,11 @@ class PortraitShooter(
             pS[i] = mP[i] - (aR * mR[i] + aG * mG[i] + aB * mB[i])
         }
 
-        // Smooth coefficients back into mR, mG, mB, mP.
         boxBlur2d(rS, sw, sh, rSub, tmp, mR)
         boxBlur2d(gS, sw, sh, rSub, tmp, mG)
         boxBlur2d(bS, sw, sh, rSub, tmp, mB)
         boxBlur2d(pS, sw, sh, rSub, tmp, mP)
 
-        // Bilinearly upsample (aR, aG, aB, b0) and apply to full working-resolution RGB.
         val xi0 = IntArray(w)
         val xi1 = IntArray(w)
         val xt = FloatArray(w)
