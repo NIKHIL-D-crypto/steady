@@ -378,7 +378,7 @@ internal object PortraitDepth {
     //              fuller on closer foreground elements that optically bleed over the focus plane)
     fun buildCocMap(
         depth: FloatArray,
-        fgMask: FloatArray,
+        fgMask: FloatArray?,
         w: Int,
         h: Int,
         tapUprightX: Float = -1f,
@@ -389,11 +389,13 @@ internal object PortraitDepth {
         val hasTap = tapUprightX in 0f..1f && tapUprightY in 0f..1f
 
         var fgCount = 0
-        for (i in 0 until n) if (fgMask[i] >= 0.70f) fgCount++
+        if (fgMask != null) {
+            for (i in 0 until n) if (fgMask[i] >= 0.70f) fgCount++
+        }
 
-        var subjSpread = 0.08f
+        var subjSpread = 0.09f
         var autoFocus = 0.65f
-        if (fgCount >= 32) {
+        if (fgMask != null && fgCount >= 32) {
             val samples = FloatArray(fgCount)
             var idx = 0
             for (i in 0 until n) if (fgMask[i] >= 0.70f) samples[idx++] = depth[i]
@@ -401,10 +403,11 @@ internal object PortraitDepth {
             autoFocus = samples[fgCount / 2]
             subjSpread = samples[(fgCount * 3) / 4] - samples[fgCount / 4]
         } else {
-            val x0 = w / 3
-            val x1 = (w * 2) / 3
-            val y0 = h / 3
-            val y1 = (h * 2) / 3
+            // Depth-only auto-focus: 75th percentile in central 45%x45% locks onto the prominent foreground subject.
+            val x0 = (w * 275) / 1000
+            val x1 = (w * 725) / 1000
+            val y0 = (h * 275) / 1000
+            val y1 = (h * 725) / 1000
             val samples = FloatArray(max(1, (x1 - x0) * (y1 - y0)))
             var idx = 0
             for (y in y0 until y1) {
@@ -412,7 +415,7 @@ internal object PortraitDepth {
                 for (x in x0 until x1) samples[idx++] = depth[row + x]
             }
             Arrays.sort(samples, 0, idx)
-            autoFocus = samples[idx / 2]
+            autoFocus = samples[(idx * 3) / 4]
         }
 
         val focusDepth = if (hasTap) {
@@ -434,7 +437,7 @@ internal object PortraitDepth {
             autoFocus
         }
 
-        val dofHalf = (0.35f * subjSpread + 0.038f).coerceIn(0.048f, 0.095f)
+        val dofHalf = (0.35f * subjSpread + if (fgMask == null) 0.042f else 0.038f).coerceIn(0.048f, 0.095f)
         val farSpan = (focusDepth * 0.72f).coerceIn(0.28f, 0.58f)
         val nearSpan = max(0.24f, (1f - focusDepth) * 0.82f)
 
@@ -442,11 +445,10 @@ internal object PortraitDepth {
         val nearCoc = FloatArray(n)
         val nearTol = dofHalf * 1.30f
         val fgFrontDead = dofHalf * 2.0f
-        val nonFgFrontDead = dofHalf * 1.35f
+        val nonFgFrontDead = dofHalf * 1.40f
 
         for (i in 0 until n) {
             val d = depth[i]
-            val m = fgMask[i]
             val behind = focusDepth - d
             val inFront = d - focusDepth
 
@@ -454,21 +456,23 @@ internal object PortraitDepth {
                 ((behind - dofHalf) / farSpan).coerceIn(0f, 1f).pow(0.85f)
             } else 0f
 
+            val m = fgMask?.get(i) ?: -1f
             // Narrow-gap fix: when ML Kit is confident a pixel is background (e.g., floor under armrest)
             // and it is not strictly closer foreground, guarantee clean background blur.
-            if (!hasTap && m < 0.20f && d <= focusDepth + 0.04f) {
+            if (!hasTap && m in 0f..0.20f && d <= focusDepth + 0.04f) {
                 val bgFloor = 0.45f * (1f - m / 0.20f)
                 if (cBg < bgFloor) cBg = bgFloor
             }
 
             // Near-foreground CoC: gentler on angled high-confidence foreground edges, fuller on closer layers.
-            val fDead = if (m > 0.75f) fgFrontDead else nonFgFrontDead
-            val nCap = if (m > 0.75f) 0.32f else 0.62f
+            val isStrongFg = m > 0.75f
+            val fDead = if (isStrongFg) fgFrontDead else nonFgFrontDead
+            val nCap = if (isStrongFg) 0.32f else 0.58f
             var cNear = if (inFront > fDead) {
                 nCap * ((inFront - fDead) / nearSpan).coerceIn(0f, 1f)
             } else 0f
 
-            if (m > 0.75f && abs(d - focusDepth) <= nearTol) {
+            if (isStrongFg && abs(d - focusDepth) <= nearTol) {
                 cBg = 0f
                 cNear = 0f
             }
