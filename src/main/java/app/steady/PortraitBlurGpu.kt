@@ -12,12 +12,15 @@ import java.nio.FloatBuffer
 import kotlin.math.max
 import kotlin.math.min
 
-// Headless OpenGL ES 2.0 3-pass optical bokeh renderer for PORTRAIT mode:
-//  - Primary path (`depthAwareBokeh`, Portrait 2.0): binds RGB color + (depth, CoC) textures, runs
-//    exact piecewise sRGB-to-linear light, scales tap radius per pixel by Circle of Confusion, and
-//    gates foreground-over-background occlusion so curved surfaces transition gradually without halos.
-//  - Fallback path (`maskedDiscBokeh`): mask-only 64-tap soft-aperture Vogel disc + 2-pass Gaussian
-//    polish when depth estimation is unavailable.
+// Headless OpenGL ES 2.0 multi-pass optical bokeh renderer for PORTRAIT mode:
+//  - Primary path (`depthAwareBokeh`, Portrait 2.0 Layered):
+//      * Texture 1 packs (R=depth, G=bgCoc, B=nearCoc).
+//      * Pass 1 (Background + Focus): 64-tap IGN-rotated rounded 7-blade polygonal aperture bokeh in
+//        exact piecewise sRGB-linear light with depth-aware foreground-occlusion gating (zero halos).
+//      * Pass 2H & 2V: 9-tap separable CoC-scaled depth-gated Gaussian polish on the background layer.
+//      * Pass 3 (Near-Foreground Layer): 32-tap scatter-as-gather soft optical bleed of closer
+//        out-of-focus foreground elements composited over the sharp focus plane back-to-front.
+//  - Fallback path (`maskedDiscBokeh`): mask-only 64-tap soft-aperture Vogel disc + 2-pass polish.
 // Returns Result(null, reason) on any EGL/GL error for safe CPU fallback.
 internal object PortraitBlurGpu {
     data class Result(val pixels: IntArray?, val note: String)
@@ -47,7 +50,6 @@ void main() {
     const float kSinG =  0.67549032;
     const float kInvTaps = 1.0 / 64.0;
 
-    // Interleaved Gradient Noise per-pixel rotation eliminates dotted specular constellations.
     float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     float ang = ign * 6.2831853;
     vec2 dir = vec2(cos(ang), sin(ang));
@@ -58,7 +60,6 @@ void main() {
     for (int k = 0; k < 64; k++) {
         float u = (float(k) + 0.5) * kInvTaps;
         float rk = sqrt(u);
-        // Gentle optical aperture taper avoids harsh double-edge Nisen bokeh on busy foliage.
         float apW = 1.0 - 0.18 * u;
         vec2 uv = clamp(vUv + dir * (rk * uScale), vec2(0.0), vec2(1.0));
         vec4 s = texture2D(uTex, uv);
@@ -76,7 +77,6 @@ void main() {
         vec3 outRgb = sqrt(clamp(sumRgb / sumW, 0.0, 1.0));
         gl_FragColor = vec4(outRgb, 1.0);
     } else {
-        // Deep interior of subject (> radius inside): mark alpha=0 so polish passes never pull it out.
         gl_FragColor = vec4(texture2D(uTex, vUv).rgb, 0.0);
     }
 }
@@ -114,8 +114,8 @@ void main() {
 }
 """
 
-    // Portrait 2.0 Pass 1: Variable per-pixel CoC Vogel disc in exact piecewise sRGB-linear light
-    // with depth-aware foreground occlusion gating. Stores active CoC in output alpha for polish.
+    // Portrait 2.0 Pass 1: Background + Focus layer with 7-blade rounded polygonal aperture,
+    // exact piecewise sRGB-linear light, variable per-pixel bgCoc, and foreground-occlusion gating.
     private const val DEPTH_BOKEH_FRAGMENT_SHADER = """
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
@@ -141,25 +141,36 @@ vec3 toSrgb(vec3 c) {
     return mix(lo, hi, step(vec3(0.0031308), cl));
 }
 
+// Rounded 7-blade lens aperture radial envelope (65% heptagon + 35% circle for smooth real-lens discs).
+float bladeScale(float ang) {
+    const float kSector = 0.8975979;   // 2 * pi / 7
+    const float kHalf   = 0.44879895;  // pi / 7
+    const float kCosH   = 0.90096887;  // cos(pi / 7)
+    float aMod = mod(ang + 6.2831853, kSector) - kHalf;
+    float poly = kCosH / max(0.5, cos(aMod));
+    return 0.65 * poly + 0.35;
+}
+
 void main() {
     vec3 centerRgb = texture2D(uColorTex, vUv).rgb;
-    vec2 centerMeta = texture2D(uDepthTex, vUv).rg;
+    vec3 centerMeta = texture2D(uDepthTex, vUv).rgb;
     float centerDepth = centerMeta.r;
-    float centerCoc = centerMeta.g;
+    float centerBgCoc = centerMeta.g;
 
-    if (centerCoc <= 0.015) {
+    if (centerBgCoc <= 0.015) {
         gl_FragColor = vec4(centerRgb, 0.0);
         return;
     }
 
     const float kCosG = -0.73736888;
     const float kSinG =  0.67549032;
+    const float kGolden = 2.3999632;
     const float kInvTaps = 1.0 / 64.0;
 
     float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    float ang = ign * 6.2831853;
-    vec2 dir = vec2(cos(ang), sin(ang));
-    vec2 radScale = uMaxScale * centerCoc;
+    float ang0 = ign * 6.2831853;
+    vec2 dir = vec2(cos(ang0), sin(ang0));
+    vec2 radScale = uMaxScale * centerBgCoc;
 
     vec3 sumRgb = vec3(0.0);
     float sumW = 0.0;
@@ -167,17 +178,18 @@ void main() {
     for (int k = 0; k < 64; k++) {
         float u = (float(k) + 0.5) * kInvTaps;
         float rk = sqrt(u);
-        float apW = 1.0 - 0.18 * u;
-        vec2 uv = clamp(vUv + dir * (rk * radScale), vec2(0.0), vec2(1.0));
+        float rPoly = rk * bladeScale(ang0 + float(k) * kGolden);
+        float apW = 1.0 - 0.16 * u;
+        vec2 uv = clamp(vUv + dir * (rPoly * radScale), vec2(0.0), vec2(1.0));
 
         vec3 sRgb = texture2D(uColorTex, uv).rgb;
-        vec2 sMeta = texture2D(uDepthTex, uv).rg;
+        vec3 sMeta = texture2D(uDepthTex, uv).rgb;
         float sDepth = sMeta.r;
-        float sCoc = sMeta.g;
+        float sBgCoc = sMeta.g;
 
-        // Prevent sharp near-foreground pixels from bleeding a halo onto deeper out-of-focus layers.
+        // Prevent sharp focus/near pixels from bleeding a halo onto deeper background layers.
         float inFront = smoothstep(0.025, 0.075, sDepth - centerDepth);
-        float reach = smoothstep(rk * centerCoc * 0.70, rk * centerCoc * 1.15 + 0.02, sCoc);
+        float reach = smoothstep(rk * centerBgCoc * 0.70, rk * centerBgCoc * 1.15 + 0.02, sBgCoc);
         float occW = (1.0 - inFront) + inFront * reach;
 
         float wt = apW * occW;
@@ -191,12 +203,11 @@ void main() {
     }
 
     vec3 outRgb = (sumW > 0.001) ? toSrgb(sumRgb / sumW) : centerRgb;
-    gl_FragColor = vec4(outRgb, centerCoc);
+    gl_FragColor = vec4(outRgb, centerBgCoc);
 }
 """
 
-    // Portrait 2.0 Pass 2H/2V: CoC-scaled, depth-gated separable 9-tap polish that fills inter-tap
-    // gaps smoothly without crossing depth cliffs or softening sharp in-focus pixels.
+    // Portrait 2.0 Pass 2H/2V: CoC-scaled, depth-gated separable 9-tap polish on background layer.
     private const val DEPTH_POLISH_FRAGMENT_SHADER = """
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
@@ -239,6 +250,92 @@ void main() {
 }
 """
 
+    // Portrait 2.0 Pass 3: Near-foreground optical bleed layer composited back-to-front OVER the
+    // sharp focus plane so closer out-of-focus elements soften smoothly over behind-focus edges.
+    private const val NEAR_BLEED_FRAGMENT_SHADER = """
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D uBgFocusTex;
+uniform sampler2D uColorTex;
+uniform sampler2D uDepthTex;
+uniform vec2 uMaxScale;
+uniform float uMaxRadius;
+varying vec2 vUv;
+
+vec3 toLinear(vec3 c) {
+    vec3 cl = max(c, vec3(0.0));
+    vec3 lo = cl / 12.92;
+    vec3 hi = pow((cl + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), cl));
+}
+
+vec3 toSrgb(vec3 c) {
+    vec3 cl = clamp(c, 0.0, 1.0);
+    vec3 lo = cl * 12.92;
+    vec3 hi = 1.055 * pow(max(cl, vec3(0.000001)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), cl));
+}
+
+void main() {
+    vec3 bgFocus = texture2D(uBgFocusTex, vUv).rgb;
+    vec3 centerMeta = texture2D(uDepthTex, vUv).rgb;
+    float centerDepth = centerMeta.r;
+    float centerNearCoc = centerMeta.b;
+
+    const float kCosG = -0.73736888;
+    const float kSinG =  0.67549032;
+    const float kInvTaps = 1.0 / 32.0;
+    const float kNearSearchFrac = 0.62;
+
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float ang0 = ign * 6.2831853;
+    vec2 dir = vec2(cos(ang0), sin(ang0));
+    vec2 searchScale = uMaxScale * kNearSearchFrac;
+    float searchRadPx = uMaxRadius * kNearSearchFrac;
+
+    vec3 nSum = vec3(0.0);
+    float nW = 0.0;
+
+    for (int k = 0; k < 32; k++) {
+        float u = (float(k) + 0.5) * kInvTaps;
+        float rk = sqrt(u);
+        float distPx = rk * searchRadPx;
+        vec2 uv = clamp(vUv + dir * (rk * searchScale), vec2(0.0), vec2(1.0));
+
+        vec3 sMeta = texture2D(uDepthTex, uv).rgb;
+        float sDepth = sMeta.r;
+        float sNearCoc = sMeta.b;
+
+        if (sNearCoc > 0.03) {
+            float sRadPx = sNearCoc * uMaxRadius;
+            float inDisc = (1.0 - smoothstep(sRadPx * 0.75, sRadPx + 1.0, distPx)) * smoothstep(0.03, 0.12, sNearCoc);
+            float depOver = smoothstep(-0.04, 0.04, sDepth - centerDepth);
+            float w = inDisc * depOver;
+            if (w > 0.001) {
+                nSum += toLinear(texture2D(uColorTex, uv).rgb) * w;
+                nW += w;
+            }
+        }
+
+        dir = vec2(dir.x * kCosG - dir.y * kSinG, dir.x * kSinG + dir.y * kCosG);
+    }
+
+    if (nW <= 0.001 && centerNearCoc <= 0.02) {
+        gl_FragColor = vec4(bgFocus, 1.0);
+        return;
+    }
+
+    float nearAlpha = clamp((nW * kInvTaps) * 1.85, 0.0, 1.0);
+    float alpha = max(nearAlpha, smoothstep(0.08, 0.25, centerNearCoc));
+    vec3 nearLin = (nW > 0.001) ? (nSum / nW) : toLinear(texture2D(uColorTex, vUv).rgb);
+    vec3 outLin = mix(toLinear(bgFocus), nearLin, alpha);
+    gl_FragColor = vec4(toSrgb(outLin), 1.0);
+}
+"""
+
     // Full-screen triangle strip: identity UV mapping preserves top-down row order across glTexImage2D + glReadPixels.
     private val QUAD_VERTS = floatArrayOf(
         -1f, -1f, 0f, 0f,
@@ -247,8 +344,7 @@ void main() {
          1f,  1f, 1f, 1f,
     )
 
-    // Separable radius-2 max dilation of foreground mask -> squared background weight so subject
-    // fringes never contaminate the blurred background layer in mask-only fallback mode.
+    // Separable radius-2 max dilation of foreground mask -> squared background weight for mask-only fallback.
     internal fun buildHaloFreeBgWeight(mask: FloatArray, w: Int, h: Int): FloatArray {
         val n = w * h
         val tmp = FloatArray(n)
@@ -283,17 +379,18 @@ void main() {
         return bgW
     }
 
-    // Portrait 2.0 depth-aware variable-CoC bokeh with exact sRGB-linear light and occlusion gating.
+    // Portrait 2.0 4-pass layered depth-of-field bokeh (7-blade aperture + bg polish + near-foreground soft bleed).
     fun depthAwareBokeh(
         px: IntArray,
         depth: FloatArray,
-        coc: FloatArray,
+        bgCoc: FloatArray,
+        nearCoc: FloatArray,
         w: Int,
         h: Int,
         maxRadius: Float,
     ): Result {
         val n = w * h
-        if (w <= 0 || h <= 0 || px.size < n || depth.size < n || coc.size < n) {
+        if (w <= 0 || h <= 0 || px.size < n || depth.size < n || bgCoc.size < n || nearCoc.size < n) {
             return Result(null, "invalid args")
         }
 
@@ -303,8 +400,10 @@ void main() {
         var vShader = 0
         var bokehShader = 0
         var polishShader = 0
+        var nearShader = 0
         var bokehProg = 0
         var polishProg = 0
+        var nearProg = 0
         val texIds = IntArray(4) // 0=colorTex, 1=depthCocTex, 2=texA, 3=texB
         val fboIds = IntArray(2) // 0=fboA(texA), 1=fboB(texB)
 
@@ -321,11 +420,15 @@ void main() {
             if (bokehShader == 0) return Result(null, "depth bokeh shader failed")
             polishShader = compileShader(GLES20.GL_FRAGMENT_SHADER, DEPTH_POLISH_FRAGMENT_SHADER)
             if (polishShader == 0) return Result(null, "depth polish shader failed")
+            nearShader = compileShader(GLES20.GL_FRAGMENT_SHADER, NEAR_BLEED_FRAGMENT_SHADER)
+            if (nearShader == 0) return Result(null, "near bleed shader failed")
 
             bokehProg = linkProgram(vShader, bokehShader)
             if (bokehProg == 0) return Result(null, "depth bokeh link failed")
             polishProg = linkProgram(vShader, polishShader)
             if (polishProg == 0) return Result(null, "depth polish link failed")
+            nearProg = linkProgram(vShader, nearShader)
+            if (nearProg == 0) return Result(null, "near bleed link failed")
 
             val out = IntArray(n)
             for (i in 0 until n) {
@@ -342,11 +445,14 @@ void main() {
 
             initTexture(texIds[0], w, h, ioBuf)
 
-            // Pack R=depth, G=coc into depthCocTex reusing `out` + `ioBuf` to keep peak RAM flat.
+            // Pack little-endian RGBA: R=depth, G=bgCoc, B=nearCoc, A=255 (reuses `out` + `ioBuf`).
+            var hasNearLayer = false
             for (i in 0 until n) {
                 val dU8 = (depth[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt()
-                val cU8 = (coc[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt()
-                out[i] = (255 shl 24) or (cU8 shl 8) or dU8
+                val bgU8 = (bgCoc[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+                val nrU8 = (nearCoc[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+                if (nrU8 > 8) hasNearLayer = true
+                out[i] = (255 shl 24) or (nrU8 shl 16) or (bgU8 shl 8) or dU8
             }
             ioBuf.clear()
             ioBuf.asIntBuffer().put(out)
@@ -378,7 +484,7 @@ void main() {
                 .asFloatBuffer()
             quadBuf.put(QUAD_VERTS)
 
-            // Pass 1: (colorTex, depthCocTex) -> fboA (texA)
+            // Pass 1: (colorTex, depthCocTex) -> fboA (texA) via 7-blade depth-aware bokeh.
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[0])
             GLES20.glUseProgram(bokehProg)
             bindQuad(bokehProg, quadBuf)
@@ -391,7 +497,7 @@ void main() {
             GLES20.glUniform2f(GLES20.glGetUniformLocation(bokehProg, "uMaxScale"), maxRadius / w.toFloat(), maxRadius / h.toFloat())
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
-            // Pass 2H (texA -> fboB/texB) + Pass 2V (texB -> fboA/texA)
+            // Pass 2H (texA -> fboB/texB) + Pass 2V (texB -> fboA/texA): separable background polish.
             GLES20.glUseProgram(polishProg)
             bindQuad(polishProg, quadBuf)
             val pTexLoc = GLES20.glGetUniformLocation(polishProg, "uTex")
@@ -417,6 +523,25 @@ void main() {
             GLES20.glUniform2f(pStepLoc, 0f, 1f / h.toFloat())
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
+            // Pass 3 (conditional): Near-foreground soft optical bleed over focus plane (texA -> fboB/texB).
+            if (hasNearLayer) {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[1])
+                GLES20.glUseProgram(nearProg)
+                bindQuad(nearProg, quadBuf)
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[2])
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[0])
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[1])
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(nearProg, "uBgFocusTex"), 0)
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(nearProg, "uColorTex"), 1)
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(nearProg, "uDepthTex"), 2)
+                GLES20.glUniform2f(GLES20.glGetUniformLocation(nearProg, "uMaxScale"), maxRadius / w.toFloat(), maxRadius / h.toFloat())
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(nearProg, "uMaxRadius"), maxRadius)
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            }
+
             ioBuf.clear()
             GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, ioBuf)
             val glErr = GLES20.glGetError()
@@ -430,7 +555,8 @@ void main() {
                 val v = out[i]
                 out[i] = (255 shl 24) or ((v and 255) shl 16) or (v and 0xFF00) or ((v ushr 16) and 255)
             }
-            return Result(out, "${egl.renderer} depth64t+2p")
+            val tag = if (hasNearLayer) "layer7b+near" else "layer7b"
+            return Result(out, "${egl.renderer} $tag")
         } catch (t: Throwable) {
             return Result(null, t.message ?: t.javaClass.simpleName)
         } finally {
@@ -439,8 +565,10 @@ void main() {
                 if (texIds[0] != 0 || texIds[1] != 0 || texIds[2] != 0 || texIds[3] != 0) {
                     GLES20.glDeleteTextures(4, texIds, 0)
                 }
+                if (nearProg != 0) GLES20.glDeleteProgram(nearProg)
                 if (polishProg != 0) GLES20.glDeleteProgram(polishProg)
                 if (bokehProg != 0) GLES20.glDeleteProgram(bokehProg)
+                if (nearShader != 0) GLES20.glDeleteShader(nearShader)
                 if (polishShader != 0) GLES20.glDeleteShader(polishShader)
                 if (bokehShader != 0) GLES20.glDeleteShader(bokehShader)
                 if (vShader != 0) GLES20.glDeleteShader(vShader)
@@ -473,8 +601,8 @@ void main() {
         var polishShader = 0
         var bokehProg = 0
         var polishProg = 0
-        val texIds = IntArray(3) // 0=srcTex, 1=texA, 2=texB
-        val fboIds = IntArray(2) // 0=fboA(texA), 1=fboB(texB)
+        val texIds = IntArray(3)
+        val fboIds = IntArray(2)
 
         try {
             val egl = initHeadlessEgl(w, h)

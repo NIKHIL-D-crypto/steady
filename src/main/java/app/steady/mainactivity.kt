@@ -84,6 +84,8 @@ class MainActivity : ComponentActivity() {
     private var showInfo = false
     private var cropPct = 10
     private var blurPct = 65
+    private var portraitFocusX = -1f
+    private var portraitFocusY = -1f
     private var teleportZoom = 20
     private var defaultOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var recording: Recording? = null
@@ -234,7 +236,11 @@ class MainActivity : ComponentActivity() {
     private fun selectMode(target: Shot) {
         if (recording != null || busy || target == shot) return
         val wasTeleport = shot == Shot.TELEPORT
+        val wasPortrait = shot == Shot.PORTRAIT
+        portraitFocusX = -1f
+        portraitFocusY = -1f
         shot = target
+        if (wasPortrait) PortraitDepth.release()
         updateModeTabs()
         rebind(keepStatus = false)
         if (wasTeleport) session.camera?.cameraControl?.setZoomRatio(1.0f)
@@ -428,6 +434,14 @@ class MainActivity : ComponentActivity() {
                         rebind(keepStatus = false)
                     }
                 }
+                Shot.PORTRAIT -> {
+                    if (portraitFocusX >= 0f) {
+                        portraitFocusX = -1f
+                        portraitFocusY = -1f
+                        showLeftAction()
+                        Toast.makeText(this, "Portrait focus: Auto", Toast.LENGTH_SHORT).show()
+                    }
+                }
                 else -> {}
             }
         }
@@ -617,6 +631,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        portraitFocusX = -1f
+        portraitFocusY = -1f
         session.camera?.cameraControl?.setExposureCompensationIndex(0)
         lightBar.progress = 0
         pro.clear(session.camera)
@@ -637,6 +653,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        PortraitDepth.release()
         videoImport.release()
         handler.removeCallbacksAndMessages(null)
         rawResultCache.clear()
@@ -762,8 +779,41 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun focusAt(x: Float, y: Float) {
+        if (shot == Shot.PORTRAIT && previewView.width > 0 && previewView.height > 0) {
+            val vw = previewView.width.toFloat()
+            val vh = previewView.height.toFloat()
+            val resInfo = session.photo?.resolutionInfo
+            val res = resInfo?.resolution
+            val rot = resInfo?.rotationDegrees ?: 0
+            val imgAspect = if (res != null && res.width > 0 && res.height > 0) {
+                val upW = if (rot == 90 || rot == 270) res.height else res.width
+                val upH = if (rot == 90 || rot == 270) res.width else res.height
+                upW.toFloat() / upH.toFloat()
+            } else {
+                if (vw >= vh) 4f / 3f else 3f / 4f
+            }
+            val viewAspect = vw / vh
+            val dispW: Float
+            val dispH: Float
+            val left: Float
+            val top: Float
+            if (viewAspect > imgAspect) {
+                dispH = vh
+                dispW = vh * imgAspect
+                left = (vw - dispW) * 0.5f
+                top = 0f
+            } else {
+                dispW = vw
+                dispH = vw / imgAspect
+                left = 0f
+                top = (vh - dispH) * 0.5f
+            }
+            portraitFocusX = ((x - left) / dispW).coerceIn(0f, 1f)
+            portraitFocusY = ((y - top) / dispH).coerceIn(0f, 1f)
+            showLeftAction()
+        }
         if (pro.enabled && focusBar.progress > 0) {
-            Toast.makeText(this, "Manual focus is on", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, if (shot == Shot.PORTRAIT) "Depth focus locked (manual AF)" else "Manual focus is on", Toast.LENGTH_SHORT).show()
             return
         }
         val cam = session.camera ?: return
@@ -774,7 +824,12 @@ class MainActivity : ComponentActivity() {
         val result = cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
         result.addListener({
             val ok = runCatching { result.get().isFocusSuccessful }.getOrNull() ?: return@addListener
-            Toast.makeText(this, if (ok) "Focused" else "Could not focus", Toast.LENGTH_SHORT).show()
+            val msg = if (shot == Shot.PORTRAIT) {
+                if (ok) "Depth focus locked" else "Depth locked (AF missed)"
+            } else {
+                if (ok) "Focused" else "Could not focus"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }, mainExecutor)
     }
 
@@ -838,6 +893,14 @@ class MainActivity : ComponentActivity() {
                     leftAction.visibility = View.INVISIBLE
                     leftAction.isEnabled = false
                 }
+            }
+            Shot.PORTRAIT -> {
+                val tapped = portraitFocusX >= 0f
+                leftAction.visibility = View.VISIBLE
+                leftAction.isEnabled = tapped
+                leftAction.alpha = if (tapped) 1f else 0.7f
+                leftAction.text = if (tapped) "TAP FOCUS" else "AUTO FOCUS"
+                stylePill(leftAction, tapped, colAmber)
             }
             else -> {
                 leftAction.visibility = View.INVISIBLE
@@ -990,7 +1053,11 @@ class MainActivity : ComponentActivity() {
         updateOrientationLock()
         updateShutterVisual()
         meter.start("PORTRAIT")
-        PortraitShooter(this, cap, blurPct, handler, mainExecutor, { showStatus(it) }) { finishPhoto(it) }.start()
+        PortraitShooter(
+            this, cap, blurPct, handler, mainExecutor,
+            { showStatus(it) }, { finishPhoto(it) },
+            portraitFocusX, portraitFocusY
+        ).start()
     }
 
     private fun toggleRecording() {

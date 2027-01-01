@@ -1,5 +1,6 @@
 package app.steady
 
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -28,10 +29,13 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-// Takes one full-resolution photo, finds the foreground subject on-device with ML Kit Subject Segmentation
-// (people, pets, or objects), blurs only the background with a masked circular disc bokeh in linear light,
-// and composites the sharp full-resolution subject back on top.
-// shortcut: uniform background blur (no hardware depth map); requires Play Services to fetch the model once.
+// Portrait 2.0 shooter:
+//  - Runs ML Kit Subject Segmentation (with per-subject masks) and LiteRT Depth Anything V2 Small
+//    (or MiDaS Small fallback) in parallel on the upright working copy.
+//  - Uses RAM-gated working resolution (1536 px on >=4.5 GB phones, 1024 px on 3 GB phones).
+//  - Refines both the segmentation mask and upscaled depth map with a fast 3-channel RGB-guided
+//    filter (snapping color edges even when foreground and background share identical luminance).
+//  - Supports tap-to-focus depth anchoring and renders 4-pass layered 7-blade optical bokeh on GPU.
 class PortraitShooter(
     private val context: Context,
     private val capture: ImageCapture,
@@ -40,6 +44,8 @@ class PortraitShooter(
     private val mainExecutor: Executor,
     private val say: (String) -> Unit,
     private val finished: (String) -> Unit,
+    private val tapFocusX: Float = -1f,
+    private val tapFocusY: Float = -1f,
 ) {
     private val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
@@ -57,18 +63,34 @@ class PortraitShooter(
         })
     }
 
+    private fun pickWorkLongSide(): Float {
+        val am = context.getSystemService(ActivityManager::class.java)
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+        val totalBytes = memInfo.totalMem
+        val largeHeapMb = am?.largeMemoryClass ?: 256
+        return if (totalBytes >= 4_500_000_000L && largeHeapMb >= 384) 1536f else 1024f
+    }
+
     private fun process(raw: File) {
-        say("Blurring background…")
+        say("Analyzing depth & subject…")
         val started = System.currentTimeMillis()
         Thread {
             var message: String
             val resultFile = File(context.cacheDir, "portrait_${stamp}_out.jpg")
+            val subjectOpts = SubjectSegmenterOptions.SubjectResultOptions.Builder()
+                .enableConfidenceMask()
+                .build()
             val segmenter = SubjectSegmentation.getClient(
-                SubjectSegmenterOptions.Builder().enableForegroundConfidenceMask().build()
+                SubjectSegmenterOptions.Builder()
+                    .enableForegroundConfidenceMask()
+                    .enableMultipleSubjects(subjectOpts)
+                    .build()
             )
             var full: Bitmap? = null
             var work: Bitmap? = null
             var upright: Bitmap? = null
+            var mlUpright: Bitmap? = null
             try {
                 val deg = exifDegrees(raw)
                 val opts = BitmapFactory.Options().apply {
@@ -80,48 +102,126 @@ class PortraitShooter(
                 val w = full.width
                 val h = full.height
 
-                // Downsample to <= 1024 px long side for fast segmentation and bokeh (blurred bg has no fine detail).
+                val targetLong = pickWorkLongSide()
                 val longSide = max(w, h)
-                val scale = min(1f, 1024f / longSide)
+                val scale = min(1f, targetLong / longSide)
                 val bw = max(16, (w * scale).roundToInt())
                 val bh = max(16, (h * scale).roundToInt())
                 work = Bitmap.createScaledBitmap(full, bw, bh, true)
 
-                // ML Kit and MiDaS depth both perform best upright; rotate the small copy once, then un-rotate results.
-                upright = rotateBitmap(work, deg)
-                val segResult = Tasks.await(segmenter.process(InputImage.fromBitmap(upright, 0)))
-                val buf = segResult.foregroundConfidenceMask
-                    ?: throw IllegalStateException("Subject mask unavailable")
-                val upMask = FloatArray(upright.width * upright.height)
-                buf.rewind()
-                buf.get(upMask)
-                val mask = unrotateMask(upMask, upright.width, upright.height, deg)
-                val tSeg1 = System.currentTimeMillis()
+                // Upright copy for depth; keep ML Kit input <= 1024 px so segmentation stays fast even at 1536 px work size.
+                val upBmp = rotateBitmap(work, deg)
+                upright = upBmp
+                val uw = upBmp.width
+                val uh = upBmp.height
+                val mlScale = min(1f, 1024f / max(uw, uh))
+                val mlW = max(16, (uw * mlScale).roundToInt())
+                val mlH = max(16, (uh * mlScale).roundToInt())
+                val mlBmp = if (mlScale < 0.99f) Bitmap.createScaledBitmap(upBmp, mlW, mlH, true) else upBmp
+                mlUpright = mlBmp
+
+                val hasTap = tapFocusX in 0f..1f && tapFocusY in 0f..1f
+
+                // Overlap ML Kit Subject Segmentation and LiteRT Depth Anything V2 on two parallel threads.
+                val aiPool = Executors.newFixedThreadPool(2)
+                var segMs = 0L
+                var depthMs = 0L
+                val (segResult, depthRes) = try {
+                    val segFuture = aiPool.submit(Callable {
+                        val t0 = System.currentTimeMillis()
+                        val res = Tasks.await(segmenter.process(InputImage.fromBitmap(mlBmp, 0)))
+                        segMs = System.currentTimeMillis() - t0
+                        res
+                    })
+                    val depthFuture = aiPool.submit(Callable {
+                        val t0 = System.currentTimeMillis()
+                        val res = PortraitDepth.estimate(context, upBmp) { status ->
+                            handler.post { say(status) }
+                        }
+                        depthMs = System.currentTimeMillis() - t0
+                        res
+                    })
+                    segFuture.get() to depthFuture.get()
+                } finally {
+                    aiPool.shutdown()
+                }
+                val tAiDone = System.currentTimeMillis()
+
+                // Pick tapped per-subject mask when multiple subjects exist; otherwise full foreground mask.
+                var pickedSubj = false
+                val upMaskRaw: FloatArray = run {
+                    if (hasTap && segResult.subjects.size > 1) {
+                        val tx = (tapFocusX * (mlW - 1)).roundToInt().coerceIn(0, mlW - 1)
+                        val ty = (tapFocusY * (mlH - 1)).roundToInt().coerceIn(0, mlH - 1)
+                        val hit = segResult.subjects.firstOrNull { subj ->
+                            val cm = subj.confidenceMask ?: return@firstOrNull false
+                            val lx = tx - subj.startX
+                            val ly = ty - subj.startY
+                            if (lx !in 0 until subj.width || ly !in 0 until subj.height) return@firstOrNull false
+                            cm.get(ly * subj.width + lx) >= 0.45f
+                        }
+                        val hitMask = hit?.confidenceMask
+                        if (hit != null && hitMask != null) {
+                            val m = FloatArray(mlW * mlH)
+                            val cm = hitMask
+                            cm.rewind()
+                            val sw = hit.width
+                            val sh = hit.height
+                            val sx0 = hit.startX
+                            val sy0 = hit.startY
+                            for (y in 0 until sh) {
+                                val dstY = sy0 + y
+                                if (dstY !in 0 until mlH) continue
+                                for (x in 0 until sw) {
+                                    val dstX = sx0 + x
+                                    if (dstX in 0 until mlW) m[dstY * mlW + dstX] = cm.get(y * sw + x)
+                                }
+                            }
+                            pickedSubj = true
+                            m
+                        } else {
+                            val buf = segResult.foregroundConfidenceMask
+                                ?: throw IllegalStateException("Subject mask unavailable")
+                            val m = FloatArray(mlW * mlH)
+                            buf.rewind()
+                            buf.get(m)
+                            m
+                        }
+                    } else {
+                        val buf = segResult.foregroundConfidenceMask
+                            ?: throw IllegalStateException("Subject mask unavailable")
+                        val m = FloatArray(mlW * mlH)
+                        buf.rewind()
+                        buf.get(m)
+                        m
+                    }
+                }
+
+                if (mlUpright !== upright) mlUpright.recycle()
+                mlUpright = null
+                upright.recycle()
+                upright = null
+
+                val mask = PortraitDepth.unrotateAndUpscale(upMaskRaw, mlW, mlH, deg, bw, bh)
 
                 var maxConf = 0f
                 for (v in mask) if (v > maxConf) maxConf = v
-                if (maxConf < 0.5f) {
+                if (maxConf < 0.5f && !(hasTap && depthRes.map != null)) {
                     message = "No foreground subject detected — try getting closer or better light"
                 } else {
-                    // Run Portrait 2.0 MiDaS Small depth estimation while upright bitmap is ready.
-                    val depthRes = PortraitDepth.estimate(context, upright) { status ->
-                        handler.post { say(status) }
-                    }
-                    val tDepth1 = System.currentTimeMillis()
-                    upright.recycle()
-                    upright = null
-
+                    handler.post { say("Rendering depth bokeh…") }
                     val smallPx = IntArray(bw * bh)
                     work.getPixels(smallPx, 0, bw, 0, 0, bw, bh)
                     work.recycle()
                     work = null
 
-                    // Edge-aware guided filter snaps the 1024-px ML Kit mask tightly onto petals, leaves & hair.
-                    val refinedMask = refineGuided(smallPx, mask, bw, bh, r = 4, eps = 0.0015f)
+                    // Fast 3-channel RGB-guided filter snaps soft mask & depth edges to true color boundaries.
+                    val refinedMask = refineGuidedRgb(smallPx, mask, bw, bh, rSub = 4, eps = 0.0018f)
                     for (i in mask.indices) mask[i] = smoothstep(0.28f, 0.76f, refinedMask[i])
 
-                    // Radius 3..18 px at 1024-px scale (~12..72 px equivalent bokeh at 12 MP).
-                    val radius = 3f + (blurPct.coerceIn(10, 100) - 10) * 15f / 90f
+                    // Scale bokeh radius proportionally with working resolution (~12..72 px equivalent at 12 MP).
+                    val resScale = max(bw, bh) / 1024f
+                    val radius = (3f + (blurPct.coerceIn(10, 100) - 10) * 15f / 90f) * resScale
                     val tBlur0 = System.currentTimeMillis()
 
                     var focusTag = ""
@@ -133,16 +233,28 @@ class PortraitShooter(
                         val rawDepthFull = PortraitDepth.unrotateAndUpscale(
                             depthRes.map, depthRes.width, depthRes.height, deg, bw, bh
                         )
-                        val snappedDepth = refineGuided(smallPx, rawDepthFull, bw, bh, r = 6, eps = 0.002f)
-                        val cocRes = PortraitDepth.buildCocMap(snappedDepth, mask, bw, bh)
-                        focusTag = " focus=%.2f".format(Locale.US, cocRes.focusDepth)
-                        val dGpu = PortraitBlurGpu.depthAwareBokeh(smallPx, snappedDepth, cocRes.coc, bw, bh, radius)
+                        val snappedDepth = refineGuidedRgb(smallPx, rawDepthFull, bw, bh, rSub = 5, eps = 0.0022f)
+                        val cocRes = PortraitDepth.buildCocMap(
+                            snappedDepth, mask, bw, bh, tapFocusX, tapFocusY, deg
+                        )
+                        val srcTag = when {
+                            cocRes.tapped && pickedSubj -> "tap+subj"
+                            cocRes.tapped -> "tap"
+                            else -> "auto"
+                        }
+                        focusTag = " focus=%.2f($srcTag)".format(Locale.US, cocRes.focusDepth)
+                        val dGpu = PortraitBlurGpu.depthAwareBokeh(
+                            smallPx, snappedDepth, cocRes.bgCoc, cocRes.nearCoc, bw, bh, radius
+                        )
                         if (dGpu.pixels != null) {
                             gpuRes = dGpu
                             usedDepth = true
-                            // Smooth full-res blend: 1.0 (sharp original) where CoC <= 0.02, 0.0 (depth-blurred) >= 0.18.
+                            // Preserve sharp original pixels only where neither bgCoc nor nearCoc is active;
+                            // dilate nearCoc slightly so soft near-foreground bleed is kept cleanly over focus edges.
+                            val nearHalo = maxPool3x3(cocRes.nearCoc, bw, bh)
                             sharpWeight = FloatArray(bw * bh) { i ->
-                                1f - smoothstep(0.02f, 0.18f, cocRes.coc[i])
+                                val cMax = max(cocRes.bgCoc[i], nearHalo[i])
+                                1f - smoothstep(0.02f, 0.16f, cMax)
                             }
                         }
                     }
@@ -165,7 +277,7 @@ class PortraitShooter(
                     val ok = saveToPictures(context, resultFile, name)
                     val secs = (System.currentTimeMillis() - started) / 1000.0
                     val depthTag = "depth=${depthRes.note}$focusTag${if (!usedDepth && depthRes.map != null) " (fallback)" else ""}"
-                    val profile = "Profile(gpu=$usedGpu, ${gpuRes.note} | $depthTag): seg=${tSeg1 - started}ms depth=${tDepth1 - tSeg1}ms blur=${tBlur1 - tBlur0}ms comp=${tComp1 - tBlur1}ms (${bw}x$bh)"
+                    val profile = "Profile(gpu=$usedGpu, ${gpuRes.note} | $depthTag): ai=${tAiDone - started}ms(seg=${segMs}ms,depth=${depthMs}ms) blur=${tBlur1 - tBlur0}ms comp=${tComp1 - tBlur1}ms (${bw}x$bh)"
                     message = if (ok) "Saved $name to Pictures/Steady\n${w}x$h, blur $blurPct%%, done in %.1f s".format(secs) + "\n" + profile
                     else "Saving the portrait photo failed"
                 }
@@ -175,6 +287,7 @@ class PortraitShooter(
                 message = "Portrait failed: ${e.message}"
             } finally {
                 segmenter.close()
+                if (mlUpright != null && mlUpright !== upright) mlUpright.recycle()
                 upright?.recycle()
                 work?.recycle()
                 full?.recycle()
@@ -200,32 +313,47 @@ class PortraitShooter(
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
     }
 
-    // Maps an upright (uw x uh) mask back into sensor orientation before postRotate(deg).
-    private fun unrotateMask(up: FloatArray, uw: Int, uh: Int, deg: Int): FloatArray {
-        if (deg == 0) return up
-        val sw = if (deg == 90 || deg == 270) uh else uw
-        val sh = if (deg == 90 || deg == 270) uw else uh
-        val out = FloatArray(sw * sh)
-        for (sy in 0 until sh) for (sx in 0 until sw) {
-            val ux: Int
-            val uy: Int
-            when (deg) {
-                90 -> { ux = sh - 1 - sy; uy = sx }
-                180 -> { ux = sw - 1 - sx; uy = sh - 1 - sy }
-                270 -> { ux = sy; uy = sw - 1 - sx }
-                else -> { ux = sx; uy = sy }
-            }
-            out[sy * sw + sx] = up[uy * uw + ux]
-        }
-        return out
-    }
-
     private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
         val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
         return t * t * (3f - 2f * t)
     }
 
-    // O(N) sliding-window separable box blur for fast edge-aware guided mask refinement.
+    // Separable radius-4 max dilation on nearCoc so full-res compositing preserves the soft near-foreground bleed band.
+    private fun maxPool3x3(src: FloatArray, w: Int, h: Int): FloatArray {
+        val n = w * h
+        val tmp = FloatArray(n)
+        val rad = 4
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                var m = src[row + x]
+                val x0 = max(0, x - rad)
+                val x1 = min(w - 1, x + rad)
+                for (nx in x0..x1) {
+                    val v = src[row + nx]
+                    if (v > m) m = v
+                }
+                tmp[row + x] = m
+            }
+        }
+        val out = FloatArray(n)
+        for (y in 0 until h) {
+            val y0 = max(0, y - rad)
+            val y1 = min(h - 1, y + rad)
+            val row = y * w
+            for (x in 0 until w) {
+                var m = tmp[row + x]
+                for (ny in y0..y1) {
+                    val v = tmp[ny * w + x]
+                    if (v > m) m = v
+                }
+                out[row + x] = m
+            }
+        }
+        return out
+    }
+
+    // O(N) sliding-window separable box blur.
     private fun boxBlur2d(src: FloatArray, w: Int, h: Int, r: Int, tmp: FloatArray, out: FloatArray) {
         val inv = 1f / (2 * r + 1)
         for (y in 0 until h) {
@@ -247,48 +375,143 @@ class PortraitShooter(
         }
     }
 
-    // Fast luminance-guided filter snaps soft segmentation masks and upscaled depth maps to real edges.
-    private fun refineGuided(px: IntArray, input: FloatArray, w: Int, h: Int, r: Int, eps: Float): FloatArray {
-        val n = w * h
-        val guide = FloatArray(n)
-        val guideSq = FloatArray(n)
-        val guideMask = FloatArray(n)
+    // Fast 3-channel RGB-guided filter (He & Sun, 2x subsampled solver + full-resolution RGB application):
+    // solves the 3x3 color covariance system per pixel so depth & mask snap cleanly onto isoluminant color edges.
+    private fun refineGuidedRgb(px: IntArray, input: FloatArray, w: Int, h: Int, rSub: Int, eps: Float): FloatArray {
+        val sw = max(8, w / 2)
+        val sh = max(8, h / 2)
+        val sn = sw * sh
+        val rS = FloatArray(sn)
+        val gS = FloatArray(sn)
+        val bS = FloatArray(sn)
+        val pS = FloatArray(sn)
         val inv255 = 1f / 255f
-        for (i in 0 until n) {
-            val c = px[i]
-            val l = (0.2126f * ((c ushr 16) and 255) + 0.7152f * ((c ushr 8) and 255) + 0.0722f * (c and 255)) * inv255
-            guide[i] = l
-            guideSq[i] = l * l
-            guideMask[i] = l * input[i]
-        }
-        val tmp = FloatArray(n)
-        val meanI = FloatArray(n)
-        val meanP = FloatArray(n)
-        val corrI = FloatArray(n)
-        val corrIp = FloatArray(n)
-        boxBlur2d(guide, w, h, r, tmp, meanI)
-        boxBlur2d(input, w, h, r, tmp, meanP)
-        boxBlur2d(guideSq, w, h, r, tmp, corrI)
-        boxBlur2d(guideMask, w, h, r, tmp, corrIp)
 
-        // Reuse guideSq as `a` and guideMask as `b`, then box-blur into meanI / meanP.
-        for (i in 0 until n) {
-            val varI = max(0f, corrI[i] - meanI[i] * meanI[i])
-            val covIp = corrIp[i] - meanI[i] * meanP[i]
-            val a = covIp / (varI + eps)
-            guideSq[i] = a
-            guideMask[i] = meanP[i] - a * meanI[i]
+        for (sy in 0 until sh) {
+            val y0 = min(h - 1, sy * 2)
+            val y1 = min(h - 1, y0 + 1)
+            val r0 = y0 * w
+            val r1 = y1 * w
+            val dRow = sy * sw
+            for (sx in 0 until sw) {
+                val x0 = min(w - 1, sx * 2)
+                val x1 = min(w - 1, x0 + 1)
+                val c00 = px[r0 + x0]; val c10 = px[r0 + x1]
+                val c01 = px[r1 + x0]; val c11 = px[r1 + x1]
+                val di = dRow + sx
+                rS[di] = (((c00 ushr 16) and 255) + ((c10 ushr 16) and 255) + ((c01 ushr 16) and 255) + ((c11 ushr 16) and 255)) * (0.25f * inv255)
+                gS[di] = (((c00 ushr 8) and 255) + ((c10 ushr 8) and 255) + ((c01 ushr 8) and 255) + ((c11 ushr 8) and 255)) * (0.25f * inv255)
+                bS[di] = ((c00 and 255) + (c10 and 255) + (c01 and 255) + (c11 and 255)) * (0.25f * inv255)
+                pS[di] = (input[r0 + x0] + input[r0 + x1] + input[r1 + x0] + input[r1 + x1]) * 0.25f
+            }
         }
-        boxBlur2d(guideSq, w, h, r, tmp, meanI)
-        boxBlur2d(guideMask, w, h, r, tmp, meanP)
-        for (i in 0 until n) {
-            meanP[i] = (meanI[i] * guide[i] + meanP[i]).coerceIn(0f, 1f)
+
+        val tmp = FloatArray(sn)
+        val prod = FloatArray(sn)
+        val mR = FloatArray(sn); val mG = FloatArray(sn); val mB = FloatArray(sn); val mP = FloatArray(sn)
+        boxBlur2d(rS, sw, sh, rSub, tmp, mR)
+        boxBlur2d(gS, sw, sh, rSub, tmp, mG)
+        boxBlur2d(bS, sw, sh, rSub, tmp, mB)
+        boxBlur2d(pS, sw, sh, rSub, tmp, mP)
+
+        fun blurProd(a: FloatArray, b: FloatArray, out: FloatArray) {
+            for (i in 0 until sn) prod[i] = a[i] * b[i]
+            boxBlur2d(prod, sw, sh, rSub, tmp, out)
         }
-        return meanP
+
+        val vRR = FloatArray(sn); val vRG = FloatArray(sn); val vRB = FloatArray(sn)
+        val vGG = FloatArray(sn); val vGB = FloatArray(sn); val vBB = FloatArray(sn)
+        val cRP = FloatArray(sn); val cGP = FloatArray(sn); val cBP = FloatArray(sn)
+
+        blurProd(rS, rS, vRR); blurProd(rS, gS, vRG); blurProd(rS, bS, vRB)
+        blurProd(gS, gS, vGG); blurProd(gS, bS, vGB); blurProd(bS, bS, vBB)
+        blurProd(rS, pS, cRP); blurProd(gS, pS, cGP); blurProd(bS, pS, cBP)
+
+        // Reuse rS, gS, bS, pS to hold per-pixel (aR, aG, aB, b0) before final box smoothing.
+        for (i in 0 until sn) {
+            val rr = vRR[i] - mR[i] * mR[i] + eps
+            val rg = vRG[i] - mR[i] * mG[i]
+            val rb = vRB[i] - mR[i] * mB[i]
+            val gg = vGG[i] - mG[i] * mG[i] + eps
+            val gb = vGB[i] - mG[i] * mB[i]
+            val bb = vBB[i] - mB[i] * mB[i] + eps
+
+            val cr = cRP[i] - mR[i] * mP[i]
+            val cg = cGP[i] - mG[i] * mP[i]
+            val cb = cBP[i] - mB[i] * mP[i]
+
+            val cof00 = gg * bb - gb * gb
+            val cof01 = rb * gb - rg * bb
+            val cof02 = rg * gb - rb * gg
+            val cof11 = rr * bb - rb * rb
+            val cof12 = rb * rg - rr * gb
+            val cof22 = rr * gg - rg * rg
+            val det = max(1e-9f, rr * cof00 + rg * cof01 + rb * cof02)
+            val invDet = 1f / det
+
+            val aR = (cof00 * cr + cof01 * cg + cof02 * cb) * invDet
+            val aG = (cof01 * cr + cof11 * cg + cof12 * cb) * invDet
+            val aB = (cof02 * cr + cof12 * cg + cof22 * cb) * invDet
+            rS[i] = aR
+            gS[i] = aG
+            bS[i] = aB
+            pS[i] = mP[i] - (aR * mR[i] + aG * mG[i] + aB * mB[i])
+        }
+
+        // Smooth coefficients back into mR, mG, mB, mP.
+        boxBlur2d(rS, sw, sh, rSub, tmp, mR)
+        boxBlur2d(gS, sw, sh, rSub, tmp, mG)
+        boxBlur2d(bS, sw, sh, rSub, tmp, mB)
+        boxBlur2d(pS, sw, sh, rSub, tmp, mP)
+
+        // Bilinearly upsample (aR, aG, aB, b0) and apply to full working-resolution RGB.
+        val xi0 = IntArray(w)
+        val xi1 = IntArray(w)
+        val xt = FloatArray(w)
+        for (x in 0 until w) {
+            val fx = ((x + 0.5f) * sw / w - 0.5f).coerceIn(0f, sw - 1f)
+            xi0[x] = floor(fx).toInt()
+            xi1[x] = min(xi0[x] + 1, sw - 1)
+            xt[x] = fx - xi0[x]
+        }
+
+        val out = FloatArray(w * h)
+        for (y in 0 until h) {
+            val fy = ((y + 0.5f) * sh / h - 0.5f).coerceIn(0f, sh - 1f)
+            val y0 = floor(fy).toInt()
+            val y1 = min(y0 + 1, sh - 1)
+            val ty = fy - y0
+            val omtY = 1f - ty
+            val sr0 = y0 * sw
+            val sr1 = y1 * sw
+            val dRow = y * w
+            for (x in 0 until w) {
+                val a = xi0[x]
+                val b = xi1[x]
+                val tx = xt[x]
+                val omtX = 1f - tx
+                val w00 = omtX * omtY
+                val w10 = tx * omtY
+                val w01 = omtX * ty
+                val w11 = tx * ty
+                val p00 = sr0 + a; val p10 = sr0 + b; val p01 = sr1 + a; val p11 = sr1 + b
+
+                val aR = mR[p00] * w00 + mR[p10] * w10 + mR[p01] * w01 + mR[p11] * w11
+                val aG = mG[p00] * w00 + mG[p10] * w10 + mG[p01] * w01 + mG[p11] * w11
+                val aB = mB[p00] * w00 + mB[p10] * w10 + mB[p01] * w01 + mB[p11] * w11
+                val b0 = mP[p00] * w00 + mP[p10] * w10 + mP[p01] * w01 + mP[p11] * w11
+
+                val c = px[dRow + x]
+                val r = ((c ushr 16) and 255) * inv255
+                val g = ((c ushr 8) and 255) * inv255
+                val bl = (c and 255) * inv255
+                out[dRow + x] = (aR * r + aG * g + aB * bl + b0).coerceIn(0f, 1f)
+            }
+        }
+        return out
     }
 
-    // Circular Vogel-disc bokeh in squared (linear-ish) light, weighted by (1 - mask) so foreground colours
-    // never bleed a glowing halo into the blurred background.
+    // CPU fallback circular Vogel-disc bokeh when GPU EGL/GLES is unavailable.
     private fun maskedDiscBokeh(px: IntArray, mask: FloatArray, w: Int, h: Int, radius: Float): IntArray {
         val n = w * h
         val lr = FloatArray(n)
@@ -304,7 +527,6 @@ class PortraitShooter(
             lg[i] = g * g
             lb[i] = b * b
         }
-        // 48 golden-angle taps cover a circular disc evenly at constant O(1) cost for any blur radius.
         val taps = 48
         val golden = 2.3999632f
         val ox = IntArray(taps)
@@ -330,7 +552,6 @@ class PortraitShooter(
                         val row = y * w
                         for (x in 0 until w) {
                             val idx = row + x
-                            // Solid interior of the subject is never visible in the background layer.
                             if (mask[idx] >= 0.99f) {
                                 out[idx] = px[idx]
                                 continue
@@ -370,7 +591,7 @@ class PortraitShooter(
         return out
     }
 
-    // Blends the blurred background onto the full-resolution bitmap in strips so peak memory stays low.
+    // Blends the depth-blurred image onto the full-resolution bitmap in strips so peak memory stays low.
     private fun compositeFull(full: Bitmap, bg: IntArray, mask: FloatArray, bw: Int, bh: Int) {
         val w = full.width
         val h = full.height

@@ -18,24 +18,54 @@ import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import java.util.Arrays
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
-// Portrait 2.0 monocular relative inverse-depth estimation via LiteRT (MiDaS Small fp16).
-// Model lookup order:
-//   1. Bundled asset (`src/main/assets/midas_small.tflite` or any `*midas*`/`*depth*.tflite`)
-//   2. Cached file (`filesDir/models/midas_small.tflite`)
-//   3. One-time on-demand download from Hugging Face (`litert-community/MiDaS-small`), verified
-//      by TFLite FlatBuffer magic ("TFL3") and cached atomically.
-// Fails safely to null on offline/error so Portrait mode falls back seamlessly to mask-only bokeh.
+// Portrait 2.0 monocular relative inverse-depth estimation via LiteRT:
+//  - Primary model: Depth Anything V2 Small (up to 518x686, Apache-2.0, sharper thin edges & gaps).
+//  - Automatic fallback: MiDaS Small fp16 (256x256) if offline with MiDaS cached or if DA2 fails.
+//  - Caches both the .tflite file permanently in filesDir/models/ (100% offline after first fetch)
+//    and the compiled LiteRT Interpreter + Adreno GPU shader cache across back-to-back Portrait shots.
+//  - Produces signed Circle of Confusion maps (bgCoc behind focus, nearCoc in front of focus) with
+//    optional tap-to-focus depth anchoring.
 internal object PortraitDepth {
-    private const val MODEL_NAME = "midas_small.tflite"
-    private const val HF_API_URL = "https://huggingface.co/api/models/litert-community/MiDaS-small"
-    private const val HF_RESOLVE_BASE = "https://huggingface.co/litert-community/MiDaS-small/resolve/main/"
+    private data class ModelSpec(
+        val id: String,
+        val fileName: String,
+        val assetKeyword: String,
+        val hfApiUrl: String,
+        val hfResolveBase: String,
+    )
+
+    private val DA2_SMALL = ModelSpec(
+        id = "da2",
+        fileName = "depth_anything_v2_small.tflite",
+        assetKeyword = "depth_anything",
+        hfApiUrl = "https://huggingface.co/api/models/litert-community/depth-anything-v2-small",
+        hfResolveBase = "https://huggingface.co/litert-community/depth-anything-v2-small/resolve/main/",
+    )
+
+    private val MIDAS_SMALL = ModelSpec(
+        id = "midas",
+        fileName = "midas_small.tflite",
+        assetKeyword = "midas",
+        hfApiUrl = "https://huggingface.co/api/models/litert-community/MiDaS-small",
+        hfResolveBase = "https://huggingface.co/litert-community/MiDaS-small/resolve/main/",
+    )
+
     private const val MIN_MODEL_BYTES = 1_000_000L
+
+    private val sessionLock = Any()
+    private var cachedSpecId: String? = null
+    private var cachedAccel: String = "cpu"
+    private var cachedInterpreter: Interpreter? = null
+    private var cachedGpuDelegate: GpuDelegate? = null
+    private var da2RuntimeBlocked = false
 
     data class DepthResult(
         val map: FloatArray?,   // normalized relative inverse depth in [0..1], 1 = nearest, 0 = farthest
@@ -45,57 +75,126 @@ internal object PortraitDepth {
     )
 
     data class CocResult(
-        val coc: FloatArray,
+        val bgCoc: FloatArray,
+        val nearCoc: FloatArray,
         val focusDepth: Float,
         val dofHalf: Float,
+        val tapped: Boolean,
     )
+
+    fun release() {
+        synchronized(sessionLock) {
+            runCatching { cachedInterpreter?.close() }
+            runCatching { cachedGpuDelegate?.close() }
+            cachedInterpreter = null
+            cachedGpuDelegate = null
+            cachedSpecId = null
+            cachedAccel = "cpu"
+        }
+    }
 
     fun estimate(
         context: Context,
         upright: Bitmap,
         onStatus: (String) -> Unit,
     ): DepthResult {
-        val t0 = System.currentTimeMillis()
-        val mapped = loadOrDownloadModel(context, onStatus)
-            ?: return DepthResult(null, 0, 0, "off(no model)")
+        val specs = if (da2RuntimeBlocked) listOf(MIDAS_SMALL) else listOf(DA2_SMALL, MIDAS_SMALL)
+        var lastErr = "off(no model)"
+        for (spec in specs) {
+            val res = runWithSpec(context, spec, upright, onStatus)
+            if (res.map != null) return res
+            lastErr = res.note
+        }
+        return DepthResult(null, 0, 0, lastErr)
+    }
 
-        var gpuDelegate: GpuDelegate? = null
-        var interpreter: Interpreter? = null
-        var scaled: Bitmap? = null
-        var accel = "cpu"
-        try {
-            val compat = CompatibilityList()
-            val gpuSupported = try {
-                compat.isDelegateSupportedOnThisDevice
-            } catch (_: Throwable) {
-                false
+    private fun runWithSpec(
+        context: Context,
+        spec: ModelSpec,
+        upright: Bitmap,
+        onStatus: (String) -> Unit,
+    ): DepthResult {
+        val tInit0 = System.currentTimeMillis()
+        var initMs = 0L
+
+        synchronized(sessionLock) {
+            val cached = cachedInterpreter
+            val activeInterp: Interpreter
+            val accel: String
+            if (cached != null && cachedSpecId == spec.id) {
+                activeInterp = cached
+                accel = cachedAccel
+            } else {
+                val mapped = loadOrDownloadModel(context, spec, onStatus)
+                    ?: return DepthResult(null, 0, 0, "${spec.id}:no-model")
+                val opened = openInterpreter(context, spec, mapped, allowGpu = true)
+                    ?: return DepthResult(null, 0, 0, "${spec.id}:init-err")
+                releaseLocked()
+                cachedInterpreter = opened.first
+                cachedGpuDelegate = opened.second
+                cachedSpecId = spec.id
+                cachedAccel = opened.third
+                activeInterp = opened.first
+                accel = opened.third
+                initMs = System.currentTimeMillis() - tInit0
             }
-            if (gpuSupported) {
-                try {
-                    val gOpts = compat.bestOptionsForThisDevice
-                    val dg = GpuDelegate(gOpts)
-                    val iOpts = Interpreter.Options().apply {
-                        addDelegate(dg)
-                        setNumThreads(4)
+
+            val firstTry = runInference(activeInterp, upright)
+            if (firstTry != null) {
+                return DepthResult(
+                    map = firstTry.map,
+                    width = firstTry.w,
+                    height = firstTry.h,
+                    note = "${spec.id}/$accel init=${initMs}ms run=${firstTry.runMs}ms ${firstTry.w}x${firstTry.h}",
+                )
+            }
+
+            // If GPU delegate compiled the graph but failed at runtime, transparently retry once on 4-thread CPU.
+            if (accel == "gpu") {
+                val mapped = loadExistingModel(context, spec)
+                if (mapped != null) {
+                    val cpuOpened = openInterpreter(context, spec, mapped, allowGpu = false)
+                    if (cpuOpened != null) {
+                        releaseLocked()
+                        cachedInterpreter = cpuOpened.first
+                        cachedGpuDelegate = null
+                        cachedSpecId = spec.id
+                        cachedAccel = "cpu"
+                        val retry = runInference(cpuOpened.first, upright)
+                        if (retry != null) {
+                            val totalInit = System.currentTimeMillis() - tInit0 - retry.runMs
+                            return DepthResult(
+                                map = retry.map,
+                                width = retry.w,
+                                height = retry.h,
+                                note = "${spec.id}/cpu init=${max(0L, totalInit)}ms run=${retry.runMs}ms ${retry.w}x${retry.h}",
+                            )
+                        }
                     }
-                    interpreter = Interpreter(mapped, iOpts)
-                    gpuDelegate = dg
-                    accel = "gpu"
-                } catch (_: Throwable) {
-                    runCatching { interpreter?.close() }
-                    runCatching { gpuDelegate?.close() }
-                    interpreter = null
-                    gpuDelegate = null
                 }
             }
-            runCatching { compat.close() }
 
-            if (interpreter == null) {
-                val cpuOpts = Interpreter.Options().apply { setNumThreads(4) }
-                interpreter = Interpreter(mapped, cpuOpts)
-                accel = "cpu"
-            }
+            releaseLocked()
+            if (spec.id == DA2_SMALL.id) da2RuntimeBlocked = true
+            return DepthResult(null, 0, 0, "${spec.id}:run-err")
+        }
+    }
 
+    private fun releaseLocked() {
+        runCatching { cachedInterpreter?.close() }
+        runCatching { cachedGpuDelegate?.close() }
+        cachedInterpreter = null
+        cachedGpuDelegate = null
+        cachedSpecId = null
+        cachedAccel = "cpu"
+    }
+
+    private data class QuadResult(val map: FloatArray, val w: Int, val h: Int, val runMs: Long)
+
+    private fun runInference(interpreter: Interpreter, upright: Bitmap): QuadResult? {
+        var scaled: Bitmap? = null
+        return try {
+            val tRun0 = System.currentTimeMillis()
             val inTensor = interpreter.getInputTensor(0)
             val inShape = inTensor.shape()
             val inType = inTensor.dataType()
@@ -137,16 +236,65 @@ internal object PortraitDepth {
                 outBuf.asFloatBuffer().get(rawDepth)
             }
 
-            // Normalize affine-invariant inverse depth via 1st..99th percentiles into [0..1] (1 = nearest).
             val norm = normalizeRobust(rawDepth)
-            val ms = System.currentTimeMillis() - t0
-            return DepthResult(norm, outW, outH, "$accel ${ms}ms ${outW}x$outH")
-        } catch (t: Throwable) {
-            return DepthResult(null, 0, 0, "err(${t.javaClass.simpleName})")
+            val runMs = System.currentTimeMillis() - tRun0
+            QuadResult(norm, outW, outH, runMs)
+        } catch (_: Throwable) {
+            null
         } finally {
             scaled?.recycle()
-            runCatching { interpreter?.close() }
-            runCatching { gpuDelegate?.close() }
+        }
+    }
+
+    private fun openInterpreter(
+        context: Context,
+        spec: ModelSpec,
+        mapped: MappedByteBuffer,
+        allowGpu: Boolean,
+    ): Triple<Interpreter, GpuDelegate?, String>? {
+        val threads = max(2, min(4, Runtime.getRuntime().availableProcessors()))
+        if (allowGpu) {
+            var compat: CompatibilityList? = null
+            var gpuDelegate: GpuDelegate? = null
+            var interpreter: Interpreter? = null
+            try {
+                compat = CompatibilityList()
+                val gpuSupported = try {
+                    compat.isDelegateSupportedOnThisDevice
+                } catch (_: Throwable) {
+                    false
+                }
+                if (gpuSupported) {
+                    val gOpts = compat.bestOptionsForThisDevice
+                    // Enable on-disk GPU shader binary caching so cold launches reuse Adreno compiled kernels.
+                    runCatching {
+                        val cacheDir = File(context.codeCacheDir, "litert_gpu_cache")
+                        if (!cacheDir.exists()) cacheDir.mkdirs()
+                        gOpts.javaClass
+                            .getMethod("setSerializationParams", String::class.java, String::class.java)
+                            .invoke(gOpts, cacheDir.absolutePath, "steady_${spec.id}_v2")
+                    }
+                    gpuDelegate = GpuDelegate(gOpts)
+                    val iOpts = Interpreter.Options().apply {
+                        addDelegate(gpuDelegate)
+                        setNumThreads(threads)
+                    }
+                    interpreter = Interpreter(mapped, iOpts)
+                    runCatching { compat.close() }
+                    return Triple(interpreter, gpuDelegate, "gpu")
+                }
+            } catch (_: Throwable) {
+                runCatching { interpreter?.close() }
+                runCatching { gpuDelegate?.close() }
+            } finally {
+                runCatching { compat?.close() }
+            }
+        }
+        return try {
+            val cpuOpts = Interpreter.Options().apply { setNumThreads(threads) }
+            Triple(Interpreter(mapped, cpuOpts), null, "cpu")
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -214,21 +362,48 @@ internal object PortraitDepth {
         return out
     }
 
-    // Derives a smooth per-pixel Circle of Confusion map [0..1] from edge-snapped relative inverse depth
-    // anchored at the ML Kit subject's median depth plane (near/focus/mid/far gradual transition).
-    fun buildCocMap(depth: FloatArray, fgMask: FloatArray, w: Int, h: Int): CocResult {
+    // Maps an upright normalized tap coordinate (ux, uy) in [0..1] into sensor-oriented pixel coordinates.
+    private fun uprightTapToSensor(ux: Float, uy: Float, deg: Int, w: Int, h: Int): Pair<Int, Int> {
+        val sxNorm: Float
+        val syNorm: Float
+        when (deg) {
+            90 -> { sxNorm = uy; syNorm = 1f - ux }
+            180 -> { sxNorm = 1f - ux; syNorm = 1f - uy }
+            270 -> { sxNorm = 1f - uy; syNorm = ux }
+            else -> { sxNorm = ux; syNorm = uy }
+        }
+        val sx = (sxNorm * (w - 1)).roundToInt().coerceIn(0, w - 1)
+        val sy = (syNorm * (h - 1)).roundToInt().coerceIn(0, h - 1)
+        return sx to sy
+    }
+
+    // Derives signed per-pixel Circle of Confusion maps:
+    //  - bgCoc   : background defocus behind focusDepth (including narrow-gap floor on non-subject holes)
+    //  - nearCoc : foreground defocus strictly closer than focusDepth (gentler on angled subject edges,
+    //              fuller on closer foreground elements that optically bleed over the focus plane)
+    fun buildCocMap(
+        depth: FloatArray,
+        fgMask: FloatArray,
+        w: Int,
+        h: Int,
+        tapUprightX: Float = -1f,
+        tapUprightY: Float = -1f,
+        deg: Int = 0,
+    ): CocResult {
         val n = w * h
+        val hasTap = tapUprightX in 0f..1f && tapUprightY in 0f..1f
+
         var fgCount = 0
         for (i in 0 until n) if (fgMask[i] >= 0.70f) fgCount++
 
-        val focusDepth: Float
-        val subjSpread: Float
+        var subjSpread = 0.08f
+        var autoFocus = 0.65f
         if (fgCount >= 32) {
             val samples = FloatArray(fgCount)
             var idx = 0
             for (i in 0 until n) if (fgMask[i] >= 0.70f) samples[idx++] = depth[i]
             Arrays.sort(samples)
-            focusDepth = samples[fgCount / 2]
+            autoFocus = samples[fgCount / 2]
             subjSpread = samples[(fgCount * 3) / 4] - samples[fgCount / 4]
         } else {
             val x0 = w / 3
@@ -242,41 +417,72 @@ internal object PortraitDepth {
                 for (x in x0 until x1) samples[idx++] = depth[row + x]
             }
             Arrays.sort(samples, 0, idx)
-            focusDepth = samples[idx / 2]
-            subjSpread = 0.08f
+            autoFocus = samples[idx / 2]
         }
 
-        val dofHalf = (0.35f * subjSpread + 0.035f).coerceIn(0.045f, 0.090f)
-        val farSpan = (focusDepth * 0.75f).coerceIn(0.28f, 0.60f)
-        val nearSpan = max(0.25f, (1f - focusDepth) * 0.85f)
+        val focusDepth = if (hasTap) {
+            val (tx, ty) = uprightTapToSensor(tapUprightX, tapUprightY, deg, w, h)
+            val rad = max(4, min(w, h) / 48)
+            val x0 = max(0, tx - rad)
+            val x1 = min(w - 1, tx + rad)
+            val y0 = max(0, ty - rad)
+            val y1 = min(h - 1, ty + rad)
+            val patch = FloatArray((x1 - x0 + 1) * (y1 - y0 + 1))
+            var idx = 0
+            for (y in y0..y1) {
+                val row = y * w
+                for (x in x0..x1) patch[idx++] = depth[row + x]
+            }
+            Arrays.sort(patch, 0, idx)
+            patch[idx / 2]
+        } else {
+            autoFocus
+        }
 
-        val coc = FloatArray(n)
-        val nearTol = dofHalf * 1.15f
-        val frontDead = dofHalf * 1.4f
+        val dofHalf = (0.35f * subjSpread + 0.038f).coerceIn(0.048f, 0.095f)
+        val farSpan = (focusDepth * 0.72f).coerceIn(0.28f, 0.58f)
+        val nearSpan = max(0.24f, (1f - focusDepth) * 0.82f)
+
+        val bgCoc = FloatArray(n)
+        val nearCoc = FloatArray(n)
+        val nearTol = dofHalf * 1.30f
+        val fgFrontDead = dofHalf * 2.0f
+        val nonFgFrontDead = dofHalf * 1.35f
+
         for (i in 0 until n) {
             val d = depth[i]
             val m = fgMask[i]
             val behind = focusDepth - d
             val inFront = d - focusDepth
 
-            val cocFar = if (behind > dofHalf) {
+            var cBg = if (behind > dofHalf) {
                 ((behind - dofHalf) / farSpan).coerceIn(0f, 1f).pow(0.85f)
             } else 0f
-            val cocNear = if (inFront > frontDead) {
-                0.55f * ((inFront - frontDead) / nearSpan).coerceIn(0f, 1f)
-            } else 0f
-            var c = max(cocFar, cocNear)
 
-            // Anchor in-focus subject core sharply while giving true background a gentle minimum defocus floor.
-            if (m > 0.75f && abs(d - focusDepth) <= nearTol) {
-                c = 0f
-            } else if (m < 0.25f) {
-                val bgFloor = 0.14f * (1f - m)
-                if (c < bgFloor) c = bgFloor
+            // Narrow-gap fix: when ML Kit is confident a pixel is background (e.g., floor visible under an
+            // armrest or between stems) and it is not strictly closer foreground, guarantee clean background blur.
+            if (!hasTap && m < 0.20f && d <= focusDepth + 0.04f) {
+                val bgFloor = 0.45f * (1f - m / 0.20f)
+                if (cBg < bgFloor) cBg = bgFloor
             }
-            coc[i] = c.coerceIn(0f, 1f)
+
+            // Near-foreground CoC: gentler on angled high-confidence foreground edges (keeps subjects like
+            // angled frames/flowers intact), fuller on closer foreground objects in front of focus.
+            val fDead = if (m > 0.75f) fgFrontDead else nonFgFrontDead
+            val nCap = if (m > 0.75f) 0.32f else 0.62f
+            var cNear = if (inFront > fDead) {
+                nCap * ((inFront - fDead) / nearSpan).coerceIn(0f, 1f)
+            } else 0f
+
+            if (m > 0.75f && abs(d - focusDepth) <= nearTol) {
+                cBg = 0f
+                cNear = 0f
+            }
+
+            bgCoc[i] = cBg.coerceIn(0f, 1f)
+            nearCoc[i] = cNear.coerceIn(0f, 1f)
         }
-        return CocResult(coc, focusDepth, dofHalf)
+        return CocResult(bgCoc, nearCoc, focusDepth, dofHalf, hasTap)
     }
 
     private fun buildInputBuffer(
@@ -305,7 +511,7 @@ internal object PortraitDepth {
             return buf
         }
 
-        // Standard ImageNet normalization expected by MiDaS Small fp16/fp32 weights.
+        // Standard ImageNet normalization expected by Depth Anything V2 (DINOv2) and MiDaS Small.
         val buf = ByteBuffer.allocateDirect(count * 3 * 4).order(ByteOrder.nativeOrder())
         val fb = buf.asFloatBuffer()
         val inv255 = 1f / 255f
@@ -352,26 +558,34 @@ internal object PortraitDepth {
         return out
     }
 
-    private fun loadOrDownloadModel(context: Context, onStatus: (String) -> Unit): MappedByteBuffer? {
-        // 1. Prefer bundled asset if packaged inside src/main/assets/.
-        loadBundledAsset(context)?.let { return it }
+    private fun loadExistingModel(context: Context, spec: ModelSpec): MappedByteBuffer? {
+        loadBundledAsset(context, spec)?.let { return it }
+        val modelFile = File(File(context.filesDir, "models"), spec.fileName)
+        return if (isValidTfliteFile(modelFile)) mapFile(modelFile) else null
+    }
 
-        // 2. Check locally cached model in filesDir/models/.
+    private fun loadOrDownloadModel(
+        context: Context,
+        spec: ModelSpec,
+        onStatus: (String) -> Unit,
+    ): MappedByteBuffer? {
+        loadBundledAsset(context, spec)?.let { return it }
+
         val dir = File(context.filesDir, "models")
-        val modelFile = File(dir, MODEL_NAME)
+        val modelFile = File(dir, spec.fileName)
         if (isValidTfliteFile(modelFile)) {
             return mapFile(modelFile)
         } else if (modelFile.exists()) {
             modelFile.delete()
         }
 
-        // 3. Download once from Hugging Face litert-community/MiDaS-small.
         if (!dir.exists()) dir.mkdirs()
-        val part = File(dir, "$MODEL_NAME.part")
+        val part = File(dir, "${spec.fileName}.part")
         try {
-            onStatus("Downloading depth model…")
-            val filename = resolveHfTfliteFilename() ?: return null
-            val ok = downloadWithRedirects("$HF_RESOLVE_BASE$filename", part, onStatus)
+            val label = if (spec.id == DA2_SMALL.id) "Depth Anything V2" else "MiDaS depth"
+            onStatus("Downloading $label model…")
+            val filename = resolveHfTfliteFilename(spec.hfApiUrl) ?: return null
+            val ok = downloadWithRedirects("${spec.hfResolveBase}$filename", part, label, onStatus)
             if (!ok || !isValidTfliteFile(part)) {
                 part.delete()
                 return null
@@ -388,12 +602,11 @@ internal object PortraitDepth {
         }
     }
 
-    private fun loadBundledAsset(context: Context): MappedByteBuffer? = try {
+    private fun loadBundledAsset(context: Context, spec: ModelSpec): MappedByteBuffer? = try {
         val list = context.assets.list("") ?: emptyArray()
-        val match = list.firstOrNull { it.equals(MODEL_NAME, ignoreCase = true) }
+        val match = list.firstOrNull { it.equals(spec.fileName, ignoreCase = true) }
             ?: list.firstOrNull {
-                it.endsWith(".tflite", ignoreCase = true) &&
-                    (it.contains("midas", ignoreCase = true) || it.contains("depth", ignoreCase = true))
+                it.endsWith(".tflite", ignoreCase = true) && it.contains(spec.assetKeyword, ignoreCase = true)
             }
         if (match != null) {
             context.assets.openFd(match).use { afd ->
@@ -414,7 +627,7 @@ internal object PortraitDepth {
         null
     }
 
-    // Verifies size and standard TFLite FlatBuffer file identifier ("TFL3" at offset 4..7).
+    // Verifies file size and TFLite FlatBuffer magic ("TFL3" at offset 4..7).
     private fun isValidTfliteFile(file: File): Boolean {
         if (!file.exists() || file.length() < MIN_MODEL_BYTES) return false
         return try {
@@ -453,8 +666,8 @@ internal object PortraitDepth {
         return null
     }
 
-    private fun resolveHfTfliteFilename(): String? {
-        val conn = openFollowingRedirects(HF_API_URL, 10_000) ?: return null
+    private fun resolveHfTfliteFilename(apiUrl: String): String? {
+        val conn = openFollowingRedirects(apiUrl, 10_000) ?: return null
         return try {
             val text = conn.inputStream.bufferedReader().use { it.readText() }
             val siblings = JSONObject(text).optJSONArray("siblings") ?: return null
@@ -463,15 +676,21 @@ internal object PortraitDepth {
                 val name = siblings.optJSONObject(i)?.optString("rfilename").orEmpty()
                 if (name.endsWith(".tflite", ignoreCase = true)) candidates.add(name)
             }
-            candidates.firstOrNull { it.contains("fp16", ignoreCase = true) }
-                ?: candidates.firstOrNull { it.contains("small", ignoreCase = true) }
+            candidates.firstOrNull { it.lowercase(Locale.US).contains("fp16") }
+                ?: candidates.firstOrNull { it.lowercase(Locale.US).contains("wi8") }
+                ?: candidates.firstOrNull { it.lowercase(Locale.US).contains("small") }
                 ?: candidates.firstOrNull()
         } finally {
             conn.disconnect()
         }
     }
 
-    private fun downloadWithRedirects(url: String, dst: File, onStatus: (String) -> Unit): Boolean {
+    private fun downloadWithRedirects(
+        url: String,
+        dst: File,
+        label: String,
+        onStatus: (String) -> Unit,
+    ): Boolean {
         val conn = openFollowingRedirects(url, 25_000) ?: return false
         return try {
             val total = conn.contentLengthLong
@@ -489,7 +708,7 @@ internal object PortraitDepth {
                             val pct = ((readTotal * 100L) / total).toInt().coerceIn(0, 100)
                             if (pct - lastPct >= 10) {
                                 lastPct = pct
-                                onStatus("Downloading depth model ($pct%)…")
+                                onStatus("Downloading $label ($pct%)…")
                             }
                         }
                     }
