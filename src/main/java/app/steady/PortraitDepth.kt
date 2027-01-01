@@ -27,31 +27,56 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-// Portrait 2.0 monocular relative inverse-depth estimation via LiteRT (MiDaS Small fp16):
-//  - Uses MiDaS Small (already verified stable on Adreno 613 with litert:1.4.0) instead of
-//    Depth Anything V2 Small (which requires LiteRT 2.x / can abort natively on 1.4.0).
-//  - Caches the .tflite file permanently in filesDir/models/ (100% offline after first fetch)
-//    and retains a warm Interpreter + GpuDelegate across back-to-back Portrait shots (cuts 4.5s cold init).
-//  - Uses a synchronous SharedPreferences sentinel to auto-fallback from GPU -> CPU if a driver
-//    ever crashes natively, and computes signed Circle of Confusion maps (bgCoc + nearCoc) with
-//    tap-to-focus depth anchoring and narrow-gap background blur protection.
+// Portrait 2.0 monocular relative inverse-depth estimation via LiteRT:
+//  - Primary: Depth Anything V2 Small (wi8 dynamic-int8, ~28 MB, [1,3,518,686] NCHW) on 4-thread CPU XNNPACK.
+//  - Fallback: MiDaS Small fp16 (256x256) on GPU delegate (or CPU), reusing cached filesDir/models/ offline.
+//  - Persistent SharedPreferences crash sentinel auto-skips any model/accelerator that triggers a native abort.
 internal object PortraitDepth {
-    private const val MODEL_NAME = "midas_small.tflite"
-    private const val LEGACY_DA2_NAME = "depth_anything_v2_small.tflite"
-    private const val HF_API_URL = "https://huggingface.co/api/models/litert-community/MiDaS-small"
-    private const val HF_RESOLVE_BASE = "https://huggingface.co/litert-community/MiDaS-small/resolve/main/"
-    private const val MIN_MODEL_BYTES = 1_000_000L
+    private data class ModelSpec(
+        val id: String,
+        val label: String,
+        val fileName: String,
+        val assetKeyword: String,
+        val hfApiUrl: String,
+        val hfResolveBase: String,
+        val preferGpu: Boolean,
+        val preferWi8: Boolean,
+    )
 
+    private val DA2_SMALL = ModelSpec(
+        id = "da2",
+        label = "Depth Anything V2",
+        fileName = "depth_anything_v2_small.tflite",
+        assetKeyword = "depth_anything",
+        hfApiUrl = "https://huggingface.co/api/models/litert-community/depth-anything-v2-small",
+        hfResolveBase = "https://huggingface.co/litert-community/depth-anything-v2-small/resolve/main/",
+        preferGpu = false, // shortcut: CPU XNNPACK avoids Adreno ViT delegate aborts; revisit on LiteRT 2.x CompiledModel
+        preferWi8 = true,
+    )
+
+    private val MIDAS_SMALL = ModelSpec(
+        id = "midas",
+        label = "MiDaS depth",
+        fileName = "midas_small.tflite",
+        assetKeyword = "midas",
+        hfApiUrl = "https://huggingface.co/api/models/litert-community/MiDaS-small",
+        hfResolveBase = "https://huggingface.co/litert-community/MiDaS-small/resolve/main/",
+        preferGpu = true,
+        preferWi8 = false,
+    )
+
+    private const val MIN_MODEL_BYTES = 1_000_000L
     private const val PREFS_NAME = "steady_depth_guard"
-    private const val KEY_INFLIGHT = "inflight_midas_v3"
-    private const val KEY_GPU_BLOCKED = "midas_gpu_blocked_v3"
-    private const val KEY_CPU_BLOCKED = "midas_cpu_blocked_v3"
+    private const val KEY_INFLIGHT = "inflight_depth_v4"
+    private const val KEY_BLOCKED_PREFIX = "blocked_v4_"
 
     private val sessionLock = Any()
+    private var cachedSpecId: String? = null
     private var cachedAccel: String = "cpu"
     private var cachedModelBuf: MappedByteBuffer? = null
     private var cachedInterpreter: Interpreter? = null
     private var cachedGpuDelegate: GpuDelegate? = null
+    private var da2FailedSession = false
 
     data class DepthResult(
         val map: FloatArray?,   // normalized relative inverse depth in [0..1], 1 = nearest, 0 = farthest
@@ -80,6 +105,7 @@ internal object PortraitDepth {
         cachedInterpreter = null
         cachedGpuDelegate = null
         cachedModelBuf = null
+        cachedSpecId = null
         cachedAccel = "cpu"
     }
 
@@ -91,19 +117,56 @@ internal object PortraitDepth {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val prevCrash = checkAndRecordPrevCrash(prefs)
 
-        // Remove any previously downloaded DA2 file so it doesn't waste internal storage.
-        runCatching {
-            val dir = File(context.filesDir, "models")
-            File(dir, LEGACY_DA2_NAME).takeIf { it.exists() }?.delete()
-            File(dir, "$LEGACY_DA2_NAME.part").takeIf { it.exists() }?.delete()
-        }
+        val specs = if (da2FailedSession) listOf(MIDAS_SMALL) else listOf(DA2_SMALL, MIDAS_SMALL)
+        val skipped = ArrayList<String>(2)
+        var lastErr = "off(no model)"
 
-        val gpuBlocked = prefs.getBoolean(KEY_GPU_BLOCKED, false)
-        val cpuBlocked = prefs.getBoolean(KEY_CPU_BLOCKED, false)
-        if (gpuBlocked && cpuBlocked) {
-            return DepthResult(null, 0, 0, "midas:disabled(prev-crash)")
+        for (spec in specs) {
+            if (isStageBlocked(prefs, spec.id)) {
+                lastErr = "${spec.id}:blocked"
+                skipped.add(lastErr)
+                continue
+            }
+            val res = runWithSpec(context, prefs, spec, upright, onStatus)
+            if (res.map != null) {
+                val extra = ArrayList<String>(2)
+                if (prevCrash != null) extra.add("rec:$prevCrash")
+                if (skipped.isNotEmpty()) extra.add(skipped.joinToString(","))
+                val suffix = if (extra.isNotEmpty()) " (${extra.joinToString(";")})" else ""
+                return res.copy(note = res.note + suffix)
+            }
+            lastErr = res.note
+            skipped.add(lastErr)
         }
+        val suffix = if (prevCrash != null) " (rec:$prevCrash)" else ""
+        return DepthResult(null, 0, 0, lastErr + suffix)
+    }
 
+    private fun checkAndRecordPrevCrash(prefs: SharedPreferences): String? {
+        val stuck = prefs.getString(KEY_INFLIGHT, null) ?: return null
+        prefs.edit()
+            .remove(KEY_INFLIGHT)
+            .putBoolean(KEY_BLOCKED_PREFIX + stuck, true)
+            .commit()
+        return stuck
+    }
+
+    private fun isStageBlocked(prefs: SharedPreferences, stage: String): Boolean =
+        prefs.getBoolean(KEY_BLOCKED_PREFIX + stage, false)
+
+    private fun setInflight(prefs: SharedPreferences, stage: String?) {
+        val ed = prefs.edit()
+        if (stage == null) ed.remove(KEY_INFLIGHT) else ed.putString(KEY_INFLIGHT, stage)
+        ed.commit()
+    }
+
+    private fun runWithSpec(
+        context: Context,
+        prefs: SharedPreferences,
+        spec: ModelSpec,
+        upright: Bitmap,
+        onStatus: (String) -> Unit,
+    ): DepthResult {
         val tInit0 = System.currentTimeMillis()
         var initMs = 0L
 
@@ -112,47 +175,52 @@ internal object PortraitDepth {
             val activeInterp: Interpreter
             val accel: String
 
-            if (cached != null) {
+            if (cached != null && cachedSpecId == spec.id) {
                 activeInterp = cached
                 accel = cachedAccel
             } else {
-                val mapped = loadOrDownloadModel(context, onStatus)
-                    ?: return DepthResult(null, 0, 0, "midas:no-model")
-                val wantGpu = !gpuBlocked
-                onStatus("Preparing MiDaS depth…")
-                setInflight(prefs, if (wantGpu) "gpu" else "cpu")
+                val mapped = loadOrDownloadModel(context, spec, onStatus)
+                    ?: return DepthResult(null, 0, 0, "${spec.id}:no-model")
+                val wantGpu = spec.preferGpu && !isStageBlocked(prefs, "${spec.id}:gpu")
+                val stageKey = if (wantGpu) "${spec.id}:gpu" else spec.id
+                onStatus("Preparing ${spec.label}…")
+                setInflight(prefs, stageKey)
                 val opened = openInterpreter(mapped, allowGpu = wantGpu)
                 setInflight(prefs, null)
-                if (opened == null) return DepthResult(null, 0, 0, "midas:init-err")
+                if (opened == null) {
+                    if (spec.id == DA2_SMALL.id) da2FailedSession = true
+                    return DepthResult(null, 0, 0, "${spec.id}:init-err")
+                }
                 releaseLocked()
                 cachedModelBuf = mapped
                 cachedInterpreter = opened.first
                 cachedGpuDelegate = opened.second
+                cachedSpecId = spec.id
                 cachedAccel = opened.third
                 activeInterp = opened.first
                 accel = opened.third
                 initMs = System.currentTimeMillis() - tInit0
             }
 
-            onStatus("Estimating depth (midas/$accel)…")
-            setInflight(prefs, accel)
+            onStatus("Estimating depth (${spec.id}/$accel)…")
+            val runStageKey = if (accel == "gpu") "${spec.id}:gpu" else spec.id
+            setInflight(prefs, runStageKey)
             val firstTry = runInference(activeInterp, upright)
             setInflight(prefs, null)
             if (firstTry != null) {
-                val rec = if (prevCrash != null) " (rec:$prevCrash)" else ""
                 return DepthResult(
                     map = firstTry.map,
                     width = firstTry.w,
                     height = firstTry.h,
-                    note = "midas/$accel init=${initMs}ms run=${firstTry.runMs}ms ${firstTry.w}x${firstTry.h}$rec",
+                    note = "${spec.id}/$accel init=${initMs}ms run=${firstTry.runMs}ms ${firstTry.w}x${firstTry.h}",
                 )
             }
 
-            if (accel == "gpu" && !cpuBlocked) {
-                val mapped = cachedModelBuf ?: loadExistingModel(context)
+            if (accel == "gpu" && !isStageBlocked(prefs, spec.id)) {
+                val mapped = cachedModelBuf ?: loadExistingModel(context, spec)
                 if (mapped != null) {
-                    onStatus("Retrying depth on CPU…")
-                    setInflight(prefs, "cpu")
+                    onStatus("Retrying ${spec.label} on CPU…")
+                    setInflight(prefs, spec.id)
                     val cpuOpened = openInterpreter(mapped, allowGpu = false)
                     val retry = if (cpuOpened != null) runInference(cpuOpened.first, upright) else null
                     setInflight(prefs, null)
@@ -161,13 +229,14 @@ internal object PortraitDepth {
                         cachedModelBuf = mapped
                         cachedInterpreter = cpuOpened.first
                         cachedGpuDelegate = null
+                        cachedSpecId = spec.id
                         cachedAccel = "cpu"
                         val totalInit = max(0L, System.currentTimeMillis() - tInit0 - retry.runMs)
                         return DepthResult(
                             map = retry.map,
                             width = retry.w,
                             height = retry.h,
-                            note = "midas/cpu init=${totalInit}ms run=${retry.runMs}ms ${retry.w}x${retry.h}",
+                            note = "${spec.id}/cpu init=${totalInit}ms run=${retry.runMs}ms ${retry.w}x${retry.h}",
                         )
                     } else {
                         runCatching { cpuOpened?.first?.close() }
@@ -176,23 +245,9 @@ internal object PortraitDepth {
             }
 
             releaseLocked()
-            return DepthResult(null, 0, 0, "midas:run-err")
+            if (spec.id == DA2_SMALL.id) da2FailedSession = true
+            return DepthResult(null, 0, 0, "${spec.id}:run-err")
         }
-    }
-
-    private fun checkAndRecordPrevCrash(prefs: SharedPreferences): String? {
-        val stuck = prefs.getString(KEY_INFLIGHT, null) ?: return null
-        val ed = prefs.edit().remove(KEY_INFLIGHT)
-        if (stuck == "gpu") ed.putBoolean(KEY_GPU_BLOCKED, true)
-        else ed.putBoolean(KEY_CPU_BLOCKED, true)
-        ed.commit()
-        return stuck
-    }
-
-    private fun setInflight(prefs: SharedPreferences, stage: String?) {
-        val ed = prefs.edit()
-        if (stage == null) ed.remove(KEY_INFLIGHT) else ed.putString(KEY_INFLIGHT, stage)
-        ed.commit()
     }
 
     private data class QuadResult(val map: FloatArray, val w: Int, val h: Int, val runMs: Long)
@@ -555,20 +610,21 @@ internal object PortraitDepth {
         return out
     }
 
-    private fun loadExistingModel(context: Context): MappedByteBuffer? {
-        loadBundledAsset(context)?.let { return it }
-        val modelFile = File(File(context.filesDir, "models"), MODEL_NAME)
+    private fun loadExistingModel(context: Context, spec: ModelSpec): MappedByteBuffer? {
+        loadBundledAsset(context, spec)?.let { return it }
+        val modelFile = File(File(context.filesDir, "models"), spec.fileName)
         return if (isValidTfliteFile(modelFile)) mapFile(modelFile) else null
     }
 
     private fun loadOrDownloadModel(
         context: Context,
+        spec: ModelSpec,
         onStatus: (String) -> Unit,
     ): MappedByteBuffer? {
-        loadBundledAsset(context)?.let { return it }
+        loadBundledAsset(context, spec)?.let { return it }
 
         val dir = File(context.filesDir, "models")
-        val modelFile = File(dir, MODEL_NAME)
+        val modelFile = File(dir, spec.fileName)
         if (isValidTfliteFile(modelFile)) {
             return mapFile(modelFile)
         } else if (modelFile.exists()) {
@@ -576,12 +632,12 @@ internal object PortraitDepth {
         }
 
         if (!dir.exists()) dir.mkdirs()
-        val part = File(dir, "$MODEL_NAME.part")
+        val part = File(dir, "${spec.fileName}.part")
         if (part.exists()) part.delete()
         try {
-            onStatus("Downloading depth model…")
-            val filename = resolveHfTfliteFilename() ?: return null
-            val ok = downloadWithRedirects("$HF_RESOLVE_BASE$filename", part, onStatus)
+            onStatus("Downloading ${spec.label} model…")
+            val filename = resolveHfTfliteFilename(spec) ?: return null
+            val ok = downloadWithRedirects("${spec.hfResolveBase}$filename", part, spec.label, onStatus)
             if (!ok || !isValidTfliteFile(part)) {
                 part.delete()
                 return null
@@ -598,11 +654,11 @@ internal object PortraitDepth {
         }
     }
 
-    private fun loadBundledAsset(context: Context): MappedByteBuffer? = try {
+    private fun loadBundledAsset(context: Context, spec: ModelSpec): MappedByteBuffer? = try {
         val list = context.assets.list("") ?: emptyArray()
-        val match = list.firstOrNull { it.equals(MODEL_NAME, ignoreCase = true) }
+        val match = list.firstOrNull { it.equals(spec.fileName, ignoreCase = true) }
             ?: list.firstOrNull {
-                it.endsWith(".tflite", ignoreCase = true) && it.contains("midas", ignoreCase = true)
+                it.endsWith(".tflite", ignoreCase = true) && it.contains(spec.assetKeyword, ignoreCase = true)
             }
         if (match != null) {
             context.assets.openFd(match).use { afd ->
@@ -661,8 +717,8 @@ internal object PortraitDepth {
         return null
     }
 
-    private fun resolveHfTfliteFilename(): String? {
-        val conn = openFollowingRedirects(HF_API_URL, 10_000) ?: return null
+    private fun resolveHfTfliteFilename(spec: ModelSpec): String? {
+        val conn = openFollowingRedirects(spec.hfApiUrl, 10_000) ?: return null
         return try {
             val text = conn.inputStream.bufferedReader().use { it.readText() }
             val siblings = JSONObject(text).optJSONArray("siblings") ?: return null
@@ -671,9 +727,17 @@ internal object PortraitDepth {
                 val name = siblings.optJSONObject(i)?.optString("rfilename").orEmpty()
                 if (name.endsWith(".tflite", ignoreCase = true)) candidates.add(name)
             }
-            candidates.firstOrNull { it.lowercase(Locale.US).contains("fp16") }
-                ?: candidates.firstOrNull { it.lowercase(Locale.US).contains("small") }
-                ?: candidates.firstOrNull()
+            if (spec.preferWi8) {
+                candidates.firstOrNull { it.lowercase(Locale.US).contains("wi8") }
+                    ?: candidates.firstOrNull { it.lowercase(Locale.US).contains("fp16") }
+                    ?: candidates.firstOrNull { it.lowercase(Locale.US).contains("small") }
+                    ?: candidates.firstOrNull()
+            } else {
+                candidates.firstOrNull { it.lowercase(Locale.US).contains("fp16") }
+                    ?: candidates.firstOrNull { it.lowercase(Locale.US).contains("wi8") }
+                    ?: candidates.firstOrNull { it.lowercase(Locale.US).contains("small") }
+                    ?: candidates.firstOrNull()
+            }
         } finally {
             conn.disconnect()
         }
@@ -682,6 +746,7 @@ internal object PortraitDepth {
     private fun downloadWithRedirects(
         url: String,
         dst: File,
+        label: String,
         onStatus: (String) -> Unit,
     ): Boolean {
         val conn = openFollowingRedirects(url, 25_000) ?: return false
@@ -701,7 +766,7 @@ internal object PortraitDepth {
                             val pct = ((readTotal * 100L) / total).toInt().coerceIn(0, 100)
                             if (pct - lastPct >= 10) {
                                 lastPct = pct
-                                onStatus("Downloading depth model ($pct%)…")
+                                onStatus("Downloading $label ($pct%)…")
                             }
                         }
                     }
